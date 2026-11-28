@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -19,6 +21,7 @@ import (
 )
 
 const installDir = "/cache/zwrt-datad"
+const devuiInstallDir = "/cache/zwrt-devui-u50pro-app"
 
 type outcome struct {
 	Success bool
@@ -28,6 +31,8 @@ type outcome struct {
 func main() {
 	base := flag.String("base-url", release.BaseURL, "HTTPS directory containing zwrt-datad-armv7")
 	local := flag.String("file", "", "use a local datad binary (offline installation)")
+	devuiLocal := flag.String("devui-file", "", "use a local zwrt-devui-u50pro.tar.gz bundle (offline installation)")
+	skipDevui := flag.Bool("skip-devui", false, "skip installing the optional U50 Pro screen UI bundle")
 	preflight := flag.Bool("preflight", false, "check device without installing")
 	verify := flag.String("verify-download", "", "download and verify to a NEW path, without installing")
 	worker := flag.String("worker", "", "internal detached deployment worker")
@@ -39,7 +44,7 @@ func main() {
 	case *verify != "":
 		err = obtain(*base, *local, *verify)
 	default:
-		err = install(*base, *local, *preflight)
+		err = install(*base, *local, *devuiLocal, *skipDevui, *preflight)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ERROR:", err)
@@ -99,7 +104,7 @@ func preflight() error {
 	return nil
 }
 
-func install(base, local string, checkOnly bool) error {
+func install(base, local, devuiLocal string, skipDevui, checkOnly bool) error {
 	fmt.Printf("U50 Pro installer r3 / datad %s\n[1/5] Checking device...\n", release.Version)
 	if err := preflight(); err != nil {
 		return err
@@ -142,7 +147,146 @@ func install(base, local string, checkOnly bool) error {
 	}
 	fmt.Printf("[4/5] Installing; worker PID %d (survives ADB disconnect)...\n", cmd.Process.Pid)
 	fmt.Println("Log:", filepath.Join(stage, "worker.log"))
-	return followWorker(cmd, stage)
+	if err = followWorker(cmd, stage); err != nil {
+		return err
+	}
+	if !skipDevui && release.DevuiSHA256 != "" && release.DevuiBytes > 0 {
+		// In offline mode (`--file`) without `--devui-file` and no base URL, skip download silently.
+		if devuiLocal != "" || (local == "" && base != "") {
+			installOptionalDevui(base, devuiLocal, stage)
+		}
+	}
+	return nil
+}
+
+func localDatadControl(action string) bool {
+	body := fmt.Sprintf(`{"action":%q,"params":{}}`, action)
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Post("http://127.0.0.1:9460/control", "application/json", bytes.NewBufferString(body))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var parsed struct {
+		OK bool `json:"ok"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed) != nil {
+		return false
+	}
+	return parsed.OK
+}
+
+func copyAtomicFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".new"
+	_ = os.Remove(tmp)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = out.Sync(); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = os.Chmod(tmp, mode); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func installOptionalDevui(base, devuiLocal, stage string) {
+	fmt.Println("[DevUI] Obtaining optional U50 Pro screen UI bundle...")
+	bundlePath := filepath.Join(stage, "devui.tar.gz")
+	extractDir := filepath.Join(stage, "devui")
+	defer func() {
+		_ = os.RemoveAll(extractDir)
+		_ = os.Remove(bundlePath)
+	}()
+	if err := obtainDevui(base, devuiLocal, bundlePath); err != nil {
+		fmt.Fprintf(os.Stderr, "[DevUI] Warning: %v; datad remains active.\n", err)
+		return
+	}
+	if info, err := os.Lstat(devuiInstallDir); err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			fmt.Fprintln(os.Stderr, "[DevUI] Warning: refusing symlinked DevUI directory; datad remains active.")
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "[DevUI] Warning: cannot inspect DevUI directory: %v\n", err)
+		return
+	}
+	if err := os.MkdirAll(devuiInstallDir, 0755); err != nil {
+		fmt.Fprintf(os.Stderr, "[DevUI] Warning: cannot create DevUI directory: %v\n", err)
+		return
+	}
+	if err := os.MkdirAll(extractDir, 0700); err != nil {
+		fmt.Fprintf(os.Stderr, "[DevUI] Warning: cannot create extract directory: %v\n", err)
+		return
+	}
+	if out, err := runCommand(60*time.Second, "tar", "-xzf", bundlePath, "-C", extractDir); err != nil {
+		fmt.Fprintf(os.Stderr, "[DevUI] Warning: failed to extract bundle: %v (%s)\n", err, strings.TrimSpace(out))
+		return
+	}
+	manifest := filepath.Join(extractDir, "DEVUI-SHA256SUMS")
+	if _, err := os.Stat(manifest); err == nil {
+		cmd := exec.Command("sha256sum", "-c", "DEVUI-SHA256SUMS")
+		cmd.Dir = extractDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "[DevUI] Warning: inner manifest check failed: %v (%s)\n", err, strings.TrimSpace(string(out)))
+			return
+		}
+	}
+	if !localDatadControl("devui.stop") {
+		_, _ = runCommand(5*time.Second, "sh", "-c", "for p in $(pidof zwrt-devui-u50pro 2>/dev/null || true); do kill -TERM \"$p\" 2>/dev/null || true; done; sleep 2")
+	}
+	allowed := []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"zwrt-devui-u50pro", 0755},
+		{"start_u50pro.sh", 0755},
+		{"NotoSansSC.ttf", 0644},
+		{"NotoSansSC-OFL.txt", 0644},
+		{"eosd-assets.bin", 0644},
+		{"DEVUI-SHA256SUMS", 0644},
+	}
+	for _, item := range allowed {
+		src := filepath.Join(extractDir, item.name)
+		if info, err := os.Lstat(src); err == nil && info.Mode().IsRegular() {
+			if err := copyAtomicFile(src, filepath.Join(devuiInstallDir, item.name), item.mode); err != nil {
+				fmt.Fprintf(os.Stderr, "[DevUI] Warning: failed to install %s: %v\n", item.name, err)
+				return
+			}
+		}
+	}
+	autostart := filepath.Join(devuiInstallDir, "autostart")
+	if _, err := os.Lstat(autostart); os.IsNotExist(err) {
+		_ = os.WriteFile(autostart, []byte("1\n"), 0644)
+	}
+	fmt.Println("[DevUI] Installed to /cache/zwrt-devui-u50pro-app; launching screen UI...")
+	if localDatadControl("devui.start") {
+		fmt.Println("[DevUI] Screen UI is running.")
+		return
+	}
+	_, _ = runCommand(10*time.Second, "sh", "-c", "nohup setsid sh /cache/zwrt-devui-u50pro-app/start_u50pro.sh --seconds 0 --allow-controls </dev/null >/dev/null 2>/cache/zwrt-devui-u50pro-app/devui.log & sleep 2")
 }
 
 func prepareStage(stage string) error {

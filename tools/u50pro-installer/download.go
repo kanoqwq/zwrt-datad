@@ -18,6 +18,8 @@ import (
 type releaseSpec struct {
 	Version, SHA256, BaseURL string
 	Bytes                    int64
+	DevuiSHA256              string
+	DevuiBytes               int64
 }
 
 // Populated by the packaging script, together with public CA certificates.
@@ -87,8 +89,24 @@ func validateELF(path string) error {
 	return nil
 }
 
-func copyVerified(src io.Reader, path string, spec releaseSpec, progress bool) (err error) {
-	if spec.Bytes < 64 || spec.Bytes > 64<<20 || len(spec.SHA256) != 64 {
+func validateGzip(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := make([]byte, 2)
+	if _, err = io.ReadFull(f, h); err != nil {
+		return err
+	}
+	if h[0] != 0x1f || h[1] != 0x8b {
+		return fmt.Errorf("not a gzip archive")
+	}
+	return nil
+}
+
+func copyVerifiedBlob(src io.Reader, path string, expectedBytes int64, expectedSHA string, validate func(string) error, progress bool) (err error) {
+	if expectedBytes < 64 || expectedBytes > 64<<20 || len(expectedSHA) != 64 {
 		return fmt.Errorf("invalid embedded release metadata")
 	}
 	if _, e := os.Lstat(path); !os.IsNotExist(e) {
@@ -108,16 +126,16 @@ func copyVerified(src io.Reader, path string, spec releaseSpec, progress bool) (
 	hash := sha256.New()
 	writers := []io.Writer{f, hash}
 	if progress {
-		writers = append(writers, &progressWriter{total: spec.Bytes})
+		writers = append(writers, &progressWriter{total: expectedBytes})
 	}
-	n, err := io.Copy(io.MultiWriter(writers...), io.LimitReader(src, spec.Bytes+1))
+	n, err := io.Copy(io.MultiWriter(writers...), io.LimitReader(src, expectedBytes+1))
 	if err != nil {
 		return err
 	}
-	if n != spec.Bytes {
-		return fmt.Errorf("size mismatch: got %d, expected %d", n, spec.Bytes)
+	if n != expectedBytes {
+		return fmt.Errorf("size mismatch: got %d, expected %d", n, expectedBytes)
 	}
-	if fmt.Sprintf("%x", hash.Sum(nil)) != spec.SHA256 {
+	if fmt.Sprintf("%x", hash.Sum(nil)) != expectedSHA {
 		return fmt.Errorf("SHA-256 mismatch; installation refused")
 	}
 	if err = f.Sync(); err != nil {
@@ -126,13 +144,19 @@ func copyVerified(src io.Reader, path string, spec releaseSpec, progress bool) (
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = validateELF(part); err != nil {
-		return err
+	if validate != nil {
+		if err = validate(part); err != nil {
+			return err
+		}
 	}
 	return os.Rename(part, path)
 }
 
-func fetchOnce(ctx context.Context, client *http.Client, raw, path string, spec releaseSpec) error {
+func copyVerified(src io.Reader, path string, spec releaseSpec, progress bool) error {
+	return copyVerifiedBlob(src, path, spec.Bytes, spec.SHA256, validateELF, progress)
+}
+
+func fetchBlobOnce(ctx context.Context, client *http.Client, raw, path string, expectedBytes int64, expectedSHA string, validate func(string) error) error {
 	if err := httpsURL(raw); err != nil {
 		return err
 	}
@@ -148,10 +172,14 @@ func fetchOnce(ctx context.Context, client *http.Client, raw, path string, spec 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if resp.ContentLength >= 0 && resp.ContentLength != spec.Bytes {
+	if resp.ContentLength >= 0 && resp.ContentLength != expectedBytes {
 		return fmt.Errorf("unexpected Content-Length: %d", resp.ContentLength)
 	}
-	return copyVerified(resp.Body, path, spec, true)
+	return copyVerifiedBlob(resp.Body, path, expectedBytes, expectedSHA, validate, true)
+}
+
+func fetchOnce(ctx context.Context, client *http.Client, raw, path string, spec releaseSpec) error {
+	return fetchBlobOnce(ctx, client, raw, path, spec.Bytes, spec.SHA256, validateELF)
 }
 
 func obtain(base, local, path string) error {
@@ -173,6 +201,35 @@ func obtain(base, local, path string) error {
 			return nil
 		}
 		fmt.Println(err)
+		if attempt < 3 {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	return err
+}
+
+func obtainDevui(base, local, path string) error {
+	if release.DevuiSHA256 == "" || release.DevuiBytes <= 0 {
+		return fmt.Errorf("no DevUI bundle configured in this installer")
+	}
+	if local != "" {
+		f, err := os.Open(local)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return copyVerifiedBlob(f, path, release.DevuiBytes, release.DevuiSHA256, validateGzip, true)
+	}
+	client := downloadClient()
+	defer client.CloseIdleConnections()
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		fmt.Printf("[DevUI] Download attempt %d/3\n", attempt)
+		err = fetchBlobOnce(context.Background(), client, strings.TrimRight(base, "/")+"/zwrt-devui-u50pro.tar.gz", path, release.DevuiBytes, release.DevuiSHA256, validateGzip)
+		if err == nil {
+			return nil
+		}
+		fmt.Println("[DevUI]", err)
 		if attempt < 3 {
 			time.Sleep(2 * time.Second)
 		}

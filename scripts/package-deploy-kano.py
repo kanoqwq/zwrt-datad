@@ -162,8 +162,11 @@ def package(args):
         if devui_bundle:
             adb_cmd += ["--devui-bundle", devui_bundle]
         run(*adb_cmd)
-        run(sys.executable, ROOT / "scripts/package-u50pro-go.py", "--output", stage,
-            "--base-url", args.base_url, "--ca-bundle", args.ca_bundle, "--upx")
+        go_cmd = [sys.executable, ROOT / "scripts/package-u50pro-go.py", "--output", stage,
+                  "--base-url", args.base_url, "--ca-bundle", args.ca_bundle, "--upx"]
+        if devui_bundle:
+            go_cmd += ["--devui-bundle", devui_bundle]
+        run(*go_cmd)
         for target in (stage, tiny):
             if digest(target / "zwrt-datad-armv7") != expected:
                 raise ValueError("daemon copies differ")
@@ -183,6 +186,8 @@ def package(args):
         generated = (BUILD / "u50pro-go-installer/generated.go").read_text()
         if expected not in generated:
             raise ValueError("Go installer was not regenerated")
+        if devui_bundle and devui_sha not in generated:
+            raise ValueError("Go installer DevUI digest mismatch")
         archive = f"U50Pro_ADB_{version}.zip"
         with zipfile.ZipFile(stage / archive) as z:
             if hashlib.sha256(z.read("U50Pro_ADB/payload/zwrt-datad")).hexdigest() != expected:

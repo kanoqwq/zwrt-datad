@@ -138,3 +138,45 @@ func TestOfflineCopy(t *testing.T) {
 		t.Fatal("accepted corrupt local binary")
 	}
 }
+
+func TestDevuiBundleDownloadAndOffline(t *testing.T) {
+	gz := make([]byte, 128)
+	gz[0], gz[1] = 0x1f, 0x8b
+	gzSHA := fmt.Sprintf("%x", sha256.Sum256(gz))
+	old := release
+	release = releaseSpec{DevuiBytes: int64(len(gz)), DevuiSHA256: gzSHA}
+	defer func() { release = old }()
+
+	// Offline valid gzip bundle
+	local := filepath.Join(t.TempDir(), "devui.tar.gz")
+	os.WriteFile(local, gz, 0600)
+	if err := obtainDevui("", local, filepath.Join(t.TempDir(), "out.tar.gz")); err != nil {
+		t.Fatalf("offline valid bundle rejected: %v", err)
+	}
+	// Reject non-gzip payload even if SHA matches
+	notGz := bytes.Repeat([]byte("A"), 128)
+	release.DevuiSHA256 = fmt.Sprintf("%x", sha256.Sum256(notGz))
+	os.WriteFile(local, notGz, 0600)
+	if obtainDevui("", local, filepath.Join(t.TempDir(), "out2.tar.gz")) == nil {
+		t.Fatal("accepted non-gzip DevUI payload")
+	}
+
+	// HTTPS download from base-url/zwrt-devui-u50pro.tar.gz
+	release.DevuiSHA256 = gzSHA
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/zwrt-devui-u50pro.tar.gz" {
+			w.Write(gz)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	oldRoots := rootsPEM
+	defer func() { rootsPEM = oldRoots }()
+	rootsPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	t.Setenv("SSL_CERT_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("SSL_CERT_DIR", t.TempDir())
+	if err := obtainDevui(server.URL, "", filepath.Join(t.TempDir(), "dl.tar.gz")); err != nil {
+		t.Fatalf("HTTPS DevUI download failed: %v", err)
+	}
+}

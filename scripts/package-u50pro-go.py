@@ -19,10 +19,20 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "build/deploy_kano")
     parser.add_argument("--ca-bundle", type=Path, required=True, help="Public Mozilla/distribution PEM root certificates, no private keys")
     parser.add_argument("--base-url", default=DEFAULT_URL)
+    parser.add_argument("--devui-bundle", type=Path, default=None, help="Optional zwrt-devui-u50pro.tar.gz bundle to pin for download/install")
     parser.add_argument("--upx", action="store_true", help="Produce a smaller UPX binary plus an unpacked fallback")
     args = parser.parse_args()
     args.output = args.output.resolve()
     binary = args.binary.read_bytes()
+    devui_sha = ""
+    devui_bytes = 0
+    if args.devui_bundle:
+        bundle_path = args.devui_bundle.resolve()
+        if not bundle_path.is_file():
+            raise ValueError(f"missing DevUI bundle: {bundle_path}")
+        bundle_data = bundle_path.read_bytes()
+        devui_sha = hashlib.sha256(bundle_data).hexdigest()
+        devui_bytes = len(bundle_data)
     provenance = json.loads((ROOT / "build/rust-release-provenance-armv7.json").read_text(encoding="utf-8"))
     version = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["datad"]["version"]
     digest = hashlib.sha256(binary).hexdigest()
@@ -57,7 +67,11 @@ def main():
         (assets / name).write_bytes(data)
         generated.append(f'//go:embed assets/{name}\nvar embedded_{variable} []byte')
         assignments.append(f'{variable} = embedded_{variable}')
-    assignments.append(f'release = releaseSpec{{Version:{json.dumps(version)}, SHA256:{json.dumps(digest)}, BaseURL:{json.dumps(args.base_url.rstrip("/"))}, Bytes:{len(binary)}}}')
+    assignments.append(
+        f'release = releaseSpec{{Version:{json.dumps(version)}, SHA256:{json.dumps(digest)}, '
+        f'BaseURL:{json.dumps(args.base_url.rstrip("/"))}, Bytes:{len(binary)}, '
+        f'DevuiSHA256:{json.dumps(devui_sha)}, DevuiBytes:{devui_bytes}}}'
+    )
     generated.append('func init() {\n' + '\n'.join(assignments) + '\n}')
     (build / "generated.go").write_text('\n'.join(generated) + '\n', encoding="utf-8")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -77,6 +91,8 @@ def main():
             "installer_source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
             "installer_source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()),
             "files": {name: {"bytes": (args.output/name).stat().st_size, "sha256": hashlib.sha256((args.output/name).read_bytes()).hexdigest()} for name in names}}
+    if devui_sha:
+        info["devui"] = {"bundle": "zwrt-devui-u50pro.tar.gz", "sha256": devui_sha, "bytes": devui_bytes}
     (args.output / "installer-build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     example_url = args.base_url or "https://YOUR-SERVER/datad/u50pro"
     (args.output / "Go安装说明.txt").write_text(f"""U50 Pro / MU5120 Go 安装器（datad {version}）
