@@ -31,6 +31,7 @@ mod traffic_history;
 mod u50;
 mod u50_apn;
 mod u50_ctl;
+mod u50_devui;
 mod u50_diag;
 mod u50_oem;
 mod u50_oem_ids;
@@ -108,6 +109,12 @@ struct Args {
     /// Disable the bundled Web interface on the authenticated LAN listener.
     #[arg(long)]
     disable_web_ui: bool,
+    /// Optional U50 Pro screen UI flag; silently ignored on all other models.
+    #[arg(long, hide = true)]
+    u50_devui: bool,
+    /// Disable automatic launch of the optional U50 Pro screen UI (ignored on other models).
+    #[arg(long)]
+    disable_devui: bool,
     #[arg(long)]
     auth_token_file: Option<PathBuf>,
     #[arg(long)]
@@ -144,6 +151,7 @@ async fn main() -> Result<()> {
         }
     }
     let args = Args::parse();
+    let _ = args.u50_devui;
     let web_ui = cfg!(feature = "web-ui") && !args.disable_web_ui;
     anyhow::ensure!(
         args.u50_model.is_some()
@@ -187,6 +195,7 @@ async fn main() -> Result<()> {
                 web_ui: web_ui && !args.u50_loopback_only,
                 enable_webshell: args.u50_enable_webshell,
                 signaling: args.u50_signaling,
+                disable_devui: args.disable_devui,
                 lan_addr: if args.u50_loopback_only {
                     None
                 } else {

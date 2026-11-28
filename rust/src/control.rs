@@ -210,6 +210,11 @@ async fn execute_inner(action: &str, params: &Value) -> Outcome {
             };
         }
         "signal.stream.status" => return Outcome::Ok(crate::u50_signal::stream_status()),
+        _ if action.starts_with("devui.") => {
+            if !crate::u50_ctl::get().is_some_and(|ctl| ctl.is_u50pro()) {
+                return Outcome::Ok(crate::u50_devui::unsupported_status());
+            }
+        }
         _ => {}
     }
     if let Some(ctl) = crate::u50_ctl::get() {

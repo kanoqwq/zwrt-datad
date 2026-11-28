@@ -1385,6 +1385,8 @@ pub struct RunOptions {
     pub enable_webshell: bool,
     /// Enable the read-only signaling capture worker (diag DCI client).
     pub signaling: bool,
+    /// Disable automatic launch of the optional U50 Pro screen UI.
+    pub disable_devui: bool,
     pub lan_addr: Option<SocketAddr>,
     pub auth_token: Option<String>,
     /// Directory for datad's own state (cloud.json, OTA, schedules, SMS
@@ -1407,6 +1409,7 @@ pub async fn run(
         web_ui,
         enable_webshell,
         signaling,
+        disable_devui,
         lan_addr,
         auth_token,
         data_dir,
@@ -1459,6 +1462,9 @@ pub async fn run(
     app.spawn_reboot_schedule();
     app.spawn_task_schedule();
     app.spawn_sms_forward();
+    if model == Model::U50Pro {
+        crate::u50_devui::spawn_autostart_if_enabled(disable_devui);
+    }
     let result = if let Some(lan_addr) = lan_addr {
         tokio::try_join!(
             app.clone().serve(bind, false, false, false),

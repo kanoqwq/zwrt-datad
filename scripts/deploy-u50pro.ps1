@@ -57,14 +57,18 @@ try {
     if (-not $AdbPath) { $AdbPath = Join-Path $PSScriptRoot 'tools/adb.exe' }
     $AdbPath = (Resolve-Path -LiteralPath $AdbPath).Path
     $payloadDir = Join-Path $PSScriptRoot 'payload'
-    $names = @('zwrt-datad', 'start.sh', 'zwrt-datad.service', 'service-control.sh', 'deploy-transaction.sh')
+    $baseNames = @('zwrt-datad', 'start.sh', 'zwrt-datad.service', 'service-control.sh', 'deploy-transaction.sh')
+    $devuiBundleName = 'zwrt-devui-u50pro.tar.gz'
+    $allowedNames = @($baseNames) + @($devuiBundleName)
     $expected = @{}
     foreach ($line in Get-Content -LiteralPath (Join-Path $payloadDir 'SHA256SUMS')) {
-        if ($line -notmatch '^([0-9a-f]{64})  ([a-zA-Z0-9.-]+)$') { throw 'Invalid package manifest' }
+        if ($line -notmatch '^([0-9a-f]{64})  ([a-zA-Z0-9._-]+)$') { throw 'Invalid package manifest' }
         $name = $Matches[2]
-        if ($name -notin $names -or $expected.ContainsKey($name)) { throw 'Unexpected or duplicate package file' }
+        if ($name -notin $allowedNames -or $expected.ContainsKey($name)) { throw 'Unexpected or duplicate package file' }
         $expected[$name] = $Matches[1]
     }
+    $hasDevui = $expected.ContainsKey($devuiBundleName)
+    $names = if ($hasDevui) { @($baseNames) + @($devuiBundleName) } else { $baseNames }
     if ($expected.Count -ne $names.Count) { throw 'Incomplete package manifest' }
     foreach ($name in $names) {
         $actual = File-Sha256 (Join-Path $payloadDir $name)
@@ -98,6 +102,10 @@ try {
     if (($identity -join '|') -ne '0|armv7l|MU5120') { throw 'Requires root ADB on MU5120 / armv7l. No deployment performed.' }
     Write-Host "Device: $Serial"
     $requiredKb = [long][Math]::Ceiling(($bytes.LongLength * 3 + 4194304) / 1024.0)
+    if ($hasDevui) {
+        $devuiLen = (Get-Item -LiteralPath (Join-Path $payloadDir $devuiBundleName)).Length
+        $requiredKb += [long][Math]::Ceiling(($devuiLen * 2 + 25165824) / 1024.0)
+    }
     $preflight = 'for t in sha256sum timeout nohup mktemp df awk tail readlink cp mv chmod dirname cmp ln sleep mkdir rm rmdir sync grep; do command -v $t >/dev/null || exit 1; done; test ! -L /cache/zwrt-datad && test ! -e /cache/zwrt-datad/.deploy-lock && free=$(df -Pk /cache | tail -1 | awk ''{print $4}'') && test "$free" -ge ' + $requiredKb
     [void](Device-Shell $preflight)
     if ($PreflightOnly) {
@@ -140,6 +148,16 @@ try {
             if ($result.StartsWith('SUCCESS: session;')) {
                 Write-Host 'No boot autostart. After reboot run:' -ForegroundColor Yellow
                 Write-Host "tools\adb.exe -s $Serial shell sh /cache/zwrt-datad/start.sh"
+            }
+            if ($hasDevui) {
+                Write-Host '[DevUI] Installing optional U50 Pro screen UI...'
+                $devuiCmd = 'set -e; D=/cache/zwrt-devui-u50pro-app; [ ! -L "$D" ]; mkdir -p "$D" ' + $remoteStage + '/devui; tar -xzf ' + $remoteStage + '/zwrt-devui-u50pro.tar.gz -C ' + $remoteStage + '/devui; if [ -f ' + $remoteStage + '/devui/DEVUI-SHA256SUMS ]; then (cd ' + $remoteStage + '/devui && sha256sum -c DEVUI-SHA256SUMS >/dev/null); fi; for p in $(pidof zwrt-devui-u50pro 2>/dev/null || true); do kill -TERM "$p" 2>/dev/null || true; done; sleep 2; for f in zwrt-devui-u50pro start_u50pro.sh NotoSansSC.ttf NotoSansSC-OFL.txt eosd-assets.bin DEVUI-SHA256SUMS; do if [ -f ' + $remoteStage + '/devui/$f ]; then cp ' + $remoteStage + '/devui/$f "$D/$f.new"; case "$f" in zwrt-devui-u50pro|start_u50pro.sh) chmod 755 "$D/$f.new" ;; *) chmod 644 "$D/$f.new" ;; esac; mv -f "$D/$f.new" "$D/$f"; fi; done; [ -f "$D/autostart" ] || echo 1 > "$D/autostart"; rm -rf ' + $remoteStage + '/devui ' + $remoteStage + '/zwrt-devui-u50pro.tar.gz; nohup setsid sh "$D/start_u50pro.sh" --seconds 0 --allow-controls </dev/null >/dev/null 2>"$D/devui.log" & sleep 2; echo DEVUI_PID=$(pidof zwrt-devui-u50pro 2>/dev/null || true)'
+                $devuiRes = Device-Shell $devuiCmd -AllowFailure -TimeoutSeconds 45
+                if ($devuiRes.Code -eq 0) {
+                    Write-Host ("[DevUI] Installed and launched (" + $devuiRes.Output.Trim() + ")") -ForegroundColor Green
+                } else {
+                    Write-Host ("[DevUI] Warning: " + $devuiRes.Output + " " + $devuiRes.Error) -ForegroundColor Yellow
+                }
             }
             exit 0
         }

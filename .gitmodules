@@ -1,0 +1,4 @@
+[submodule "external/zwrt-devui"]
+	path = external/zwrt-devui
+	url = https://github.com/kanoqwq/zwrt-devui-u50pro.git
+	branch = u50pro

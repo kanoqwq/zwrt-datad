@@ -1483,8 +1483,12 @@ async fn usb_status(State(app): State<App>) -> Json<Value> {
     )
 }
 fn capability_controls() -> Vec<&'static str> {
-    if crate::u50_ctl::get().is_some() {
-        let mut controls = crate::u50_ctl::CONTROLS.to_vec();
+    if let Some(ctl) = crate::u50_ctl::get() {
+        let mut controls: Vec<&'static str> = crate::u50_ctl::CONTROLS
+            .iter()
+            .copied()
+            .filter(|a| ctl.is_u50pro() || !a.starts_with("devui."))
+            .collect();
         controls.extend_from_slice(&["hosts.status", "hosts.save", "hosts.restore"]);
         return controls;
     }

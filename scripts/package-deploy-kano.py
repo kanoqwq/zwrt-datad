@@ -110,11 +110,19 @@ def package(args):
             raise ValueError(f"missing Windows platform-tools file: {name}")
     if not args.tiny_downloader.is_file() or not args.ca_bundle.is_file():
         raise ValueError("tiny downloader and public CA bundle must exist")
+    devui_bundle = args.devui_bundle.resolve() if args.devui_bundle else None
+    devui_sha = ""
+    devui_bytes = 0
+    if devui_bundle:
+        if not devui_bundle.is_file():
+            raise ValueError(f"missing DevUI bundle: {devui_bundle}")
+        devui_sha = digest(devui_bundle)
+        devui_bytes = devui_bundle.stat().st_size
     # Share exactly the same URL validation as the installer template.
     spec = importlib.util.spec_from_file_location("shell_package", ROOT / "scripts/package-u50pro.py")
     shell = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(shell)
-    shell.render_installer(binary.read_bytes(), version, args.base_url)
+    shell.render_installer(binary.read_bytes(), version, args.base_url, devui_sha, devui_bytes)
 
     def run(*argv):
         subprocess.run(list(map(str, argv)), cwd=ROOT, check=True)
@@ -126,34 +134,44 @@ def package(args):
         stage = work / "package"
         tiny = stage / "tiny-bootstrap"
         for target in (stage, tiny):
-            run(sys.executable, ROOT / "scripts/package-u50pro.py", "--output", target,
-                "--base-url", args.base_url, "--tiny-downloader", args.tiny_downloader)
+            cmd = [sys.executable, ROOT / "scripts/package-u50pro.py", "--output", target,
+                   "--base-url", args.base_url, "--tiny-downloader", args.tiny_downloader]
+            if devui_bundle:
+                cmd += ["--devui-bundle", devui_bundle]
+            run(*cmd)
         bootstrap = (tiny / "bootstrap-u50pro.sh").read_bytes()
         paste = commands(bootstrap, args.base_url)
+        extra_upload = " and zwrt-devui-u50pro.tar.gz" if devui_bundle else ""
         text = ("U50 Pro installation - 6 commands\n\n"
-                "Upload the matching install-datad.sh and zwrt-datad-armv7 first.\n"
+                f"Upload the matching install-datad.sh, zwrt-datad-armv7{extra_upload} first.\n"
                 "Run adb shell, then paste ONE numbered command at a time.\n"
                 "Keep the same shell session. Wait for SUCCESS.\n\n")
         text += "\n\n".join(f"Step {i+1}/6\n{line}" for i, line in enumerate(paste)) + "\n"
         for target in (stage, tiny):
             for name in ("install-steps.txt", "一键安装命令.txt"):
                 (target / name).write_bytes(text.encode("ascii"))
-            (target / "一键安装说明.txt").write_bytes(b"Upload install-datad.sh and zwrt-datad-armv7 together, then follow install-steps.txt.\n")
+            (target / "一键安装说明.txt").write_bytes(
+                f"Upload install-datad.sh, zwrt-datad-armv7{extra_upload} together, then follow install-steps.txt.\n".encode("ascii")
+            )
             run("sh", "-n", target / "install-datad.sh")
             run("sh", "-n", target / "bootstrap-u50pro.sh")
         helper = stage / "u50get/tiny/u50get-tiny"
         helper.parent.mkdir(parents=True)
         shutil.copyfile(args.tiny_downloader, helper)
-        run(sys.executable, ROOT / "scripts/package-u50pro-adb.py", "--output", stage,
-            "--adb-dir", args.adb_dir)
+        adb_cmd = [sys.executable, ROOT / "scripts/package-u50pro-adb.py", "--output", stage, "--adb-dir", args.adb_dir]
+        if devui_bundle:
+            adb_cmd += ["--devui-bundle", devui_bundle]
+        run(*adb_cmd)
         run(sys.executable, ROOT / "scripts/package-u50pro-go.py", "--output", stage,
             "--base-url", args.base_url, "--ca-bundle", args.ca_bundle, "--upx")
         for target in (stage, tiny):
             if digest(target / "zwrt-datad-armv7") != expected:
                 raise ValueError("daemon copies differ")
+            if devui_bundle and digest(target / "zwrt-devui-u50pro.tar.gz") != devui_sha:
+                raise ValueError("DevUI bundle copies differ")
             # Re-rendering verifies the full script, including embedded digest/size.
             actual = (target / "install-datad.sh").read_text(encoding="utf-8")
-            if actual != shell.render_installer(binary.read_bytes(), version, args.base_url):
+            if actual != shell.render_installer(binary.read_bytes(), version, args.base_url, devui_sha, devui_bytes):
                 raise ValueError("installer template mismatch")
             if (target / "bootstrap-u50pro.sh").read_text(encoding="utf-8") != shell.render_bootstrap(actual, helper.read_bytes(), args.base_url):
                 raise ValueError("bootstrap mismatch")
@@ -169,10 +187,14 @@ def package(args):
         with zipfile.ZipFile(stage / archive) as z:
             if hashlib.sha256(z.read("U50Pro_ADB/payload/zwrt-datad")).hexdigest() != expected:
                 raise ValueError("ADB ZIP daemon mismatch")
+            if devui_bundle and hashlib.sha256(z.read("U50Pro_ADB/payload/zwrt-devui-u50pro.tar.gz")).hexdigest() != devui_sha:
+                raise ValueError("ADB ZIP DevUI bundle mismatch")
         (stage / "LATEST_ADB_PACKAGE.txt").write_text(archive + "\n", encoding="ascii")
         report = {"sha256": expected, "bytes": binary.stat().st_size, "version": version,
                   "shell_bootstrap_paste_go_adb_verified": True, "max_paste_command_chars": max(map(len, paste)),
                   "features": provenance.get("features", []), "web_assets_sha256": provenance.get("web_assets_sha256")}
+        if devui_bundle:
+            report["devui"] = {"bundle": "zwrt-devui-u50pro.tar.gz", "sha256": devui_sha, "bytes": devui_bytes}
         (stage / "package-verification.json").write_text(json.dumps(report, indent=2) + "\n", encoding="ascii")
         publish(stage, output, work / "previous")
         published = True
@@ -192,4 +214,5 @@ if __name__ == "__main__":
     parser.add_argument("--tiny-downloader", type=Path, default=BUILD / "u50get/u50get-tiny")
     parser.add_argument("--ca-bundle", type=Path, default=Path("/etc/ssl/certs/ca-certificates.crt"))
     parser.add_argument("--api-only", action="store_true")
+    parser.add_argument("--devui-bundle", type=Path, default=None, help="Optional zwrt-devui-u50pro.tar.gz bundle to include")
     package(parser.parse_args())

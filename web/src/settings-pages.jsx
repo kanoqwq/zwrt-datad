@@ -27,6 +27,7 @@ import {
   Info,
   Cable,
   MessageSquare,
+  Monitor,
   Network,
   Radio,
   RefreshCw,
@@ -88,12 +89,16 @@ export const SETTINGS_GROUPS = [
       ["nv", "NV 工具", Database],
       ["nms", "NMS 远程管理", Globe],
       ["oem", "官方后台避让", Shield],
+      ["devui", "屏幕 UI (DevUI)", Monitor],
       ["signal", "信令分析", Radio],
     ],
   ],
 ];
 export function SettingsPage() {
-  const { navigate } = useServices();
+  const { navigate, connection } = useServices();
+  const hasDevui = (connection?.capabilities?.controls ?? []).includes(
+    "devui.status",
+  );
   return (
     <Stack>
       <ConnectionPanel />
@@ -101,16 +106,18 @@ export function SettingsPage() {
         {SETTINGS_GROUPS.map(([title, items]) => (
           <Panel key={title} title={title} icon={Settings}>
             <Stack gap={3}>
-              {items.map(([id, label, Icon]) => (
-                <NavLink
-                  key={id}
-                  label={label}
-                  leftSection={<Icon size={17} />}
-                  rightSection={<ArrowRight size={14} />}
-                  onClick={() => navigate(id)}
-                  className="settings-entry"
-                />
-              ))}
+              {items
+                .filter(([id]) => id !== "devui" || hasDevui)
+                .map(([id, label, Icon]) => (
+                  <NavLink
+                    key={id}
+                    label={label}
+                    leftSection={<Icon size={17} />}
+                    rightSection={<ArrowRight size={14} />}
+                    onClick={() => navigate(id)}
+                    className="settings-entry"
+                  />
+                ))}
             </Stack>
           </Panel>
         ))}

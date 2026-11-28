@@ -21,6 +21,7 @@ const MAX_REPLY: usize = 64 * 1024;
 const SESSION_LIFETIME: Duration = Duration::from_secs(15 * 60);
 const LOGIN_INTERVAL: Duration = Duration::from_secs(3);
 const PAUSED_ERROR: &str = "已暂停官方后台访问，请等待自动恢复或在 App 中手动恢复";
+const LCD_UNLOCKED_ERROR: &str = "原厂拒绝登录（登录码 5）：设备屏幕已解锁，请先锁定设备屏幕后再试";
 
 #[derive(Default)]
 pub(crate) struct AccessPause {
@@ -315,18 +316,7 @@ impl Bridge {
         let response = request.send().await.map_err(|_| "OEM write failed")?;
         self.response(response).await
     }
-    /// The WebUI proves knowledge of `sha256(password)` (upper-case hex) with
-    /// `sha256(first + LD)`. The firmware stores exactly that first hash as
-    /// `admin_Password`, so the daemon (root, same device) can open its own
-    /// session without ever seeing the password.
-    async fn login_with_first_hash(&self, first: Zeroizing<String>) -> Result<Value, String> {
-        {
-            let mut last = self.inner.last_login.lock().await;
-            if last.is_some_and(|at| at.elapsed() < LOGIN_INTERVAL) {
-                return Err("login rate limited".into());
-            }
-            *last = Some(Instant::now());
-        }
+    async fn login_exchange(&self, first: &str) -> Result<(String, String), String> {
         let (challenge, first_cookie) = self.get("LD", "").await?;
         let Some(ld) = challenge
             .get("LD")
@@ -335,21 +325,69 @@ impl Bridge {
         else {
             return Err("OEM login challenge unavailable".into());
         };
-        let proof = sha256_hex(&format!("{}{ld}", first.as_str()));
+        let proof = sha256_hex(&format!("{first}{ld}"));
         let form = vec![
             ("goformId".into(), "LOGIN".into()),
             ("isTest".into(), "false".into()),
             ("password".into(), proof),
         ];
         let (result, second_cookie) = self.post(&form, &first_cookie).await?;
-        let accepted = matches!(
-            result.get("result").and_then(Value::as_str),
-            Some("0" | "4")
-        );
-        if !accepted {
+        let code = result
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let cookie = cookies_from_two(&first_cookie, &second_cookie);
+        Ok((code, cookie))
+    }
+
+    /// The WebUI proves knowledge of `sha256(password)` (upper-case hex) with
+    /// `sha256(first + LD)`. The firmware stores exactly that first hash as
+    /// `admin_Password`, so the daemon (root, same device) can open its own
+    /// session without ever seeing the password.
+    async fn login_with_first_hash(&self, first: Zeroizing<String>) -> Result<Value, String> {
+        self.login_with_first_hash_inner(
+            first,
+            crate::u50_devui::is_running,
+            crate::u50_devui::clear_oem_lcd_loginfo,
+        )
+        .await
+    }
+
+    async fn login_with_first_hash_inner<FRun, FClear>(
+        &self,
+        first: Zeroizing<String>,
+        devui_running: FRun,
+        clear_lcd_loginfo: FClear,
+    ) -> Result<Value, String>
+    where
+        FRun: Fn() -> bool,
+        FClear: Fn() -> bool,
+    {
+        {
+            let mut last = self.inner.last_login.lock().await;
+            if last.is_some_and(|at| at.elapsed() < LOGIN_INTERVAL) {
+                return Err("login rate limited".into());
+            }
+            *last = Some(Instant::now());
+        }
+        let (mut code, mut cookie) = self.login_exchange(first.as_str()).await?;
+        // Result "5" means GoAhead saw RAM NV `lcd_loginfo=ok` (OEM screen unlocked).
+        // When DevUI is running, the official `zte_topsw_qtui` is SIGSTOP'd and
+        // cannot clear a stale `lcd_loginfo=ok` on its own; clear it in RAM and
+        // retry once immediately without tripping the 3s login rate limit.
+        if code == "5" && devui_running() && clear_lcd_loginfo() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (retry_code, retry_cookie) = self.login_exchange(first.as_str()).await?;
+            code = retry_code;
+            cookie = retry_cookie;
+        }
+        if code == "5" {
+            return Err(LCD_UNLOCKED_ERROR.into());
+        }
+        if !matches!(code.as_str(), "0" | "4") {
             return Err("OEM login rejected".into());
         }
-        let cookie = cookies_from_two(&first_cookie, &second_cookie);
         let (status, status_cookie) = self.get("loginfo", &cookie).await?;
         let cookie = if status_cookie.is_empty() {
             cookie
@@ -912,6 +950,108 @@ mod tests {
         assert_eq!(bridge.get("loginfo", "").await.unwrap_err(), PAUSED_ERROR);
         assert_eq!(bridge.post(&[], "").await.unwrap_err(), PAUSED_ERROR);
         assert_eq!(count.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn login_code_5_surfaces_clear_error_when_devui_stopped_and_self_heals_when_running() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let lcd_unlocked = Arc::new(AtomicBool::new(true));
+        let login_posts = Arc::new(AtomicUsize::new(0));
+        let ld = "A".repeat(64);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/goform/goform_get_cmd_process",
+                axum::routing::get({
+                    let ld = ld.clone();
+                    move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                        let ld = ld.clone();
+                        async move {
+                            match q.get("cmd").map(String::as_str) {
+                                Some("LD") => axum::Json(json!({"LD": ld})),
+                                Some("loginfo") => axum::Json(json!({"loginfo": "ok"})),
+                                _ => axum::Json(json!({})),
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/goform/goform_set_cmd_process",
+                axum::routing::post({
+                    let lcd_unlocked = lcd_unlocked.clone();
+                    let login_posts = login_posts.clone();
+                    move || {
+                        let lcd_unlocked = lcd_unlocked.clone();
+                        let login_posts = login_posts.clone();
+                        async move {
+                            login_posts.fetch_add(1, Ordering::SeqCst);
+                            let code = if lcd_unlocked.load(Ordering::SeqCst) {
+                                "5"
+                            } else {
+                                "0"
+                            };
+                            axum::Json(json!({"result": code}))
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Case 1: DevUI NOT running -> do NOT clear lcd_loginfo, return clear code-5 error.
+        let bridge1 = Bridge::new(
+            Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            url.clone(),
+            "127.0.0.1".into(),
+        )
+        .unwrap();
+        let err = bridge1
+            .login_with_first_hash_inner(
+                Zeroizing::new("0".repeat(64)),
+                || false,
+                || {
+                    lcd_unlocked.store(false, Ordering::SeqCst);
+                    true
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, LCD_UNLOCKED_ERROR);
+        assert!(lcd_unlocked.load(Ordering::SeqCst));
+        assert_eq!(login_posts.load(Ordering::SeqCst), 1);
+
+        // Case 2: DevUI IS running -> clears stale lcd_loginfo and retries immediately.
+        let bridge2 = Bridge::new(
+            Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            url,
+            "127.0.0.1".into(),
+        )
+        .unwrap();
+        let ok = bridge2
+            .login_with_first_hash_inner(
+                Zeroizing::new("0".repeat(64)),
+                || true,
+                {
+                    let lcd_unlocked = lcd_unlocked.clone();
+                    move || {
+                        lcd_unlocked.store(false, Ordering::SeqCst);
+                        true
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert!(!lcd_unlocked.load(Ordering::SeqCst));
+        assert_eq!(login_posts.load(Ordering::SeqCst), 3);
         server.abort();
     }
 

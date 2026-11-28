@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def package(output, adb_dir):
+def package(output, adb_dir, devui_bundle=None):
     binary = (ROOT / 'build/zwrt-datad-armv7-candidate').read_bytes()
     info = json.loads((ROOT / 'build/rust-release-provenance-armv7.json').read_text(encoding='utf-8'))
     version = json.loads((ROOT / 'version.json').read_text(encoding='utf-8'))['datad']['version']
@@ -37,6 +37,11 @@ def package(output, adb_dir):
     unit = host.split("<<'UNIT'\n", 1)[1].split('\nUNIT\n', 1)[0] + '\n'
     put(payload / 'start.sh', starter.encode())
     put(payload / 'zwrt-datad.service', unit.encode())
+    has_devui = False
+    if devui_bundle:
+        devui_data = Path(devui_bundle).read_bytes()
+        put(payload / 'zwrt-devui-u50pro.tar.gz', devui_data)
+        has_devui = True
     sums = ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in generated)
     put(payload / 'SHA256SUMS', sums.encode('ascii'))
     put(kit / 'INSTALL.ps1', (ROOT / 'scripts/deploy-u50pro.ps1').read_text(encoding='utf-8').encode('utf-8-sig'))
@@ -75,6 +80,8 @@ App 选择 ZWRT，地址填设备 IP（通常 192.168.0.1），端口 9461，adm
 '''
     if 'web-ui' in info.get('features', []):
         readme += '\n本包内置网页版：安装后访问 http://设备IP:9461/ui/，使用设备管理账号密码登录。\n网页默认开启，可用启动参数 --disable-web-ui 禁用；原API接口继续可用。\n'
+    if has_devui:
+        readme += '\n本包已内置可选屏幕 UI（zwrt-devui-u50pro.tar.gz）：安装完 datad 后自动部署到 /cache/zwrt-devui-u50pro-app 并拉起，可在网页「设置 → 屏幕 UI (DevUI)」启停或换壁纸。\n'
     put(kit / '使用说明.txt', readme.encode('utf-8-sig'))
     zip_path = output / f'U50Pro_ADB_{version}.zip'
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
@@ -88,5 +95,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adb-dir', type=Path, required=True, help='Android SDK platform-tools directory')
     parser.add_argument('--output', type=Path, default=ROOT / 'build/deploy_kano')
+    parser.add_argument('--devui-bundle', type=Path, default=None, help='Optional zwrt-devui-u50pro.tar.gz bundle')
     args = parser.parse_args()
-    package(args.output, args.adb_dir)
+    package(args.output, args.adb_dir, devui_bundle=args.devui_bundle)

@@ -1,0 +1,630 @@
+//! Managed optional U50 Pro screen UI (`zwrt-devui-u50pro`) supervision & wallpaper control.
+//!
+//! All DevUI files live under `/cache/zwrt-devui-u50pro-app` (or `ZWRT_DATAD_DEVUI_DIR`
+//! in host tests). Failures here are strictly isolated from `zwrt-datad` telemetry,
+//! WebUI, and cellular controls.
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, UNIX_EPOCH},
+};
+
+const DEFAULT_DIR: &str = "/cache/zwrt-devui-u50pro-app";
+const BIN_NAME: &str = "zwrt-devui-u50pro";
+const START_SCRIPT: &str = "start_u50pro.sh";
+const FONT_NAME: &str = "NotoSansSC.ttf";
+const EOSD_ASSETS: &str = "eosd-assets.bin";
+const AUTOSTART_FILE: &str = "autostart";
+const PID_FILE: &str = "devui.pid";
+const WALLPAPER_PNG: &str = "wallpaper.png";
+const WALLPAPER_JPG: &str = "wallpaper.jpg";
+const WALLPAPER_CFG: &str = "wallpaper.cfg";
+const MAX_WALLPAPER_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_DIM: i64 = 28;
+const DEFAULT_BLUR: i64 = 46;
+
+pub fn dir() -> PathBuf {
+    std::env::var("ZWRT_DATAD_DEVUI_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR))
+}
+
+fn is_regular_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn file_mtime(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn read_autostart(root: &Path) -> bool {
+    let path = root.join(AUTOSTART_FILE);
+    if !is_regular_no_symlink(&path) {
+        return false;
+    }
+    fs::read_to_string(path)
+        .map(|s| matches!(s.trim(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+}
+
+fn read_wallpaper_cfg(root: &Path) -> (i64, i64) {
+    let mut dim = DEFAULT_DIM;
+    let mut blur = DEFAULT_BLUR;
+    let path = root.join(WALLPAPER_CFG);
+    if is_regular_no_symlink(&path)
+        && let Ok(text) = fs::read_to_string(path)
+    {
+        for line in text.lines().take(16) {
+            if let Some(rest) = line.trim().strip_prefix("dim=")
+                && let Ok(v) = rest.trim().parse::<i64>()
+            {
+                dim = v.clamp(0, 85);
+            } else if let Some(rest) = line.trim().strip_prefix("blur=")
+                && let Ok(v) = rest.trim().parse::<i64>()
+            {
+                blur = v.clamp(0, 100);
+            }
+        }
+    }
+    (dim, blur)
+}
+
+#[cfg(unix)]
+fn proc_stat_state_and_ppid(pid: i32) -> Option<(char, i32)> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 2..)?;
+    let mut parts = rest.split_whitespace();
+    let state = parts.next()?.chars().next()?;
+    let ppid = parts.next()?.parse::<i32>().ok()?;
+    Some((state, ppid))
+}
+
+#[cfg(unix)]
+fn pid_matches_devui(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // Never treat zombie/dead processes as running (reaped or about to be reaped).
+    if let Some((state, _)) = proc_stat_state_and_ppid(pid)
+        && matches!(state, 'Z' | 'X' | 'x')
+    {
+        return false;
+    }
+    let comm_path = format!("/proc/{pid}/comm");
+    if let Ok(comm) = fs::read_to_string(&comm_path) {
+        let name = comm.trim();
+        if name == BIN_NAME || name == "zwrt-devui-u50p" {
+            return true;
+        }
+    }
+    let cmd_path = format!("/proc/{pid}/cmdline");
+    if let Ok(raw) = fs::read(&cmd_path) {
+        let text = String::from_utf8_lossy(&raw);
+        if text.contains(BIN_NAME) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `(main_pids, guard_pids)` for all live `zwrt-devui-u50pro` processes.
+/// `rt_guard` is forked directly by the main UI process (so its `ppid` is another
+/// live DevUI PID) and intentionally ignores `SIGTERM` so it can restore the OEM
+/// screen if the parent dies.
+#[cfg(unix)]
+fn find_split_pids(root: &Path) -> (Vec<i32>, Vec<i32>) {
+    let mut found: Vec<(i32, i32)> = Vec::new();
+    let pid_file_pid = {
+        let pid_file = root.join(PID_FILE);
+        if is_regular_no_symlink(&pid_file) {
+            fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+                .filter(|&p| pid_matches_devui(p))
+        } else {
+            None
+        }
+    };
+    if let Some(pid) = pid_file_pid
+        && let Some((_, ppid)) = proc_stat_state_and_ppid(pid)
+    {
+        found.push((pid, ppid));
+    }
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(pid) = name.parse::<i32>()
+                && !found.iter().any(|&(p, _)| p == pid)
+                && pid_matches_devui(pid)
+                && let Some((_, ppid)) = proc_stat_state_and_ppid(pid)
+            {
+                found.push((pid, ppid));
+            }
+        }
+    }
+    let all_pids: Vec<i32> = found.iter().map(|&(p, _)| p).collect();
+    let mut mains = Vec::new();
+    let mut guards = Vec::new();
+    for &(pid, ppid) in &found {
+        if all_pids.contains(&ppid) {
+            guards.push(pid);
+        } else {
+            mains.push(pid);
+        }
+    }
+    (mains, guards)
+}
+
+#[cfg(unix)]
+fn find_pids(root: &Path) -> Vec<i32> {
+    let (mut mains, guards) = find_split_pids(root);
+    mains.extend(guards);
+    mains
+}
+
+#[cfg(not(unix))]
+fn find_pids(_root: &Path) -> Vec<i32> {
+    Vec::new()
+}
+
+/// True while at least one live `zwrt-devui-u50pro` process is running (meaning
+/// the official `zte_topsw_qtui` process is SIGSTOP'd and cannot clear `lcd_loginfo`).
+pub fn is_running() -> bool {
+    !find_pids(&dir()).is_empty()
+}
+
+/// Clear the volatile RAM-only `lcd_loginfo` flag via `cfg set lcd_loginfo=`.
+/// Never calls `cfg save` and never touches flash or user settings.
+pub fn clear_oem_lcd_loginfo() -> bool {
+    let bin = std::env::var("ZWRT_DATAD_U50_CFG_BIN").unwrap_or_else(|_| "/usr/bin/cfg".into());
+    if !Path::new(&bin).is_file() {
+        return false;
+    }
+    Command::new(&bin)
+        .args(["set", "lcd_loginfo="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn send_signal(pid: i32, sig: libc::c_int) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
+}
+
+#[cfg(not(unix))]
+fn send_signal(_pid: i32, _sig: i32) -> bool {
+    false
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("invalid path")?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
+    let mut file = fs::File::create(&tmp).map_err(|e| format!("create temp file: {e}"))?;
+    file.write_all(data)
+        .map_err(|e| format!("write temp file: {e}"))?;
+    let _ = file.sync_all();
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("replace {}: {e}", path.display())
+    })
+}
+
+fn current_wallpaper(root: &Path) -> Option<(&'static str, PathBuf)> {
+    let png = root.join(WALLPAPER_PNG);
+    if is_regular_no_symlink(&png) {
+        return Some(("png", png));
+    }
+    let jpg = root.join(WALLPAPER_JPG);
+    if is_regular_no_symlink(&jpg) {
+        return Some(("jpg", jpg));
+    }
+    None
+}
+
+pub fn unsupported_status() -> Value {
+    json!({
+        "supported": false,
+        "ignored": true,
+        "installed": false,
+        "running": false,
+        "pid": Value::Null,
+        "pids": [],
+        "autostart": false,
+    })
+}
+
+pub fn status() -> Value {
+    let root = dir();
+    let bin = root.join(BIN_NAME);
+    let script = root.join(START_SCRIPT);
+    let installed = is_regular_no_symlink(&bin) && is_regular_no_symlink(&script);
+    let pids = if installed { find_pids(&root) } else { Vec::new() };
+    let running = !pids.is_empty();
+    let autostart = read_autostart(&root);
+    let (dim, blur) = read_wallpaper_cfg(&root);
+    let wp = current_wallpaper(&root);
+    let (wp_custom, wp_format, wp_bytes, wp_updated_at) = match wp {
+        Some((fmt, path)) => (
+            true,
+            Some(fmt),
+            fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0),
+            file_mtime(&path),
+        ),
+        None => (false, None, 0, None),
+    };
+    json!({
+        "supported": true,
+        "dir": root.display().to_string(),
+        "installed": installed,
+        "running": running,
+        "pid": pids.first().copied(),
+        "pids": pids,
+        "autostart": autostart,
+        "binary_bytes": if installed { fs::symlink_metadata(&bin).map(|m| m.len()).unwrap_or(0) } else { 0 },
+        "binary_sha256": if installed { file_sha256(&bin) } else { None },
+        "assets": {
+            "font": is_regular_no_symlink(&root.join(FONT_NAME)),
+            "eosd": is_regular_no_symlink(&root.join(EOSD_ASSETS)),
+        },
+        "wallpaper": {
+            "custom": wp_custom,
+            "format": wp_format,
+            "bytes": wp_bytes,
+            "updated_at": wp_updated_at,
+            "dim": dim,
+            "blur": blur,
+        }
+    })
+}
+
+pub fn start() -> Result<Value, String> {
+    let root = dir();
+    let bin = root.join(BIN_NAME);
+    let script = root.join(START_SCRIPT);
+    if !is_regular_no_symlink(&bin) || !is_regular_no_symlink(&script) {
+        return Err(format!("DevUI is not installed in {}", root.display()));
+    }
+    if !find_pids(&root).is_empty() {
+        return Ok(status());
+    }
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(root.join("devui.log"))
+        .map_err(|e| format!("open devui.log: {e}"))?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg(&script)
+        .arg("--seconds")
+        .arg("0")
+        .arg("--allow-controls")
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                // Ensure DevUI never inherits blocked or ignored signals from datad/tokio.
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut empty);
+                libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                libc::signal(libc::SIGUSR1, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch DevUI: {e}"))?;
+    // Detached daemon: wait briefly to catch immediate launch errors, then hand
+    // the Child to a background reaper thread so exiting DevUI never turns into
+    // an un-reaped zombie child of zwrt-datad.
+    for _ in 0..20 {
+        if let Ok(Some(exit)) = child.try_wait() {
+            let reason = fs::read_to_string(root.join("devui.log")).unwrap_or_default();
+            let detail = reason.trim();
+            return Err(if detail.is_empty() {
+                format!("DevUI exited immediately ({exit})")
+            } else {
+                format!("DevUI failed to start: {detail}")
+            });
+        }
+        if !find_pids(&root).is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(125));
+    }
+    let _ = std::thread::Builder::new()
+        .name("devui-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    let st = status();
+    if st.get("running").and_then(Value::as_bool) != Some(true) {
+        let reason = fs::read_to_string(root.join("devui.log")).unwrap_or_default();
+        let detail = reason.trim();
+        return Err(if detail.is_empty() {
+            "DevUI process did not become active".into()
+        } else {
+            format!("DevUI did not start: {detail}")
+        });
+    }
+    let _ = clear_oem_lcd_loginfo();
+    Ok(st)
+}
+
+pub fn stop() -> Result<Value, String> {
+    let root = dir();
+    if find_pids(&root).is_empty() {
+        let _ = fs::remove_file(root.join(PID_FILE));
+        return Ok(status());
+    }
+    #[cfg(unix)]
+    {
+        // Step 1: Signal only main UI PID(s) with SIGTERM so their rt_guard child
+        // stays alive and cleanly restores OEM UI, touch grab, and backlight.
+        let (mains, _) = find_split_pids(&root);
+        for &pid in &mains {
+            let _ = send_signal(pid, libc::SIGTERM);
+        }
+        for tick in 0..32 {
+            if find_pids(&root).is_empty() {
+                break;
+            }
+            if tick == 16 {
+                // Re-send SIGTERM to any still-running main PID in case an earlier
+                // signal landed while the UI was waking/switching state.
+                let (cur_mains, _) = find_split_pids(&root);
+                for &pid in &cur_mains {
+                    let _ = send_signal(pid, libc::SIGTERM);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(125));
+        }
+        // Step 2: If a main UI process is still wedged (e.g. blocked HTTP join),
+        // SIGKILL ONLY the main PID — never rt_guard. u50pro_runtime's guard
+        // specifically detects writer death via pipe EOF and restores the OEM display.
+        let (still_mains, _) = find_split_pids(&root);
+        if !still_mains.is_empty() {
+            for &pid in &still_mains {
+                let _ = send_signal(pid, libc::SIGKILL);
+            }
+            for _ in 0..32 {
+                if find_pids(&root).is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(125));
+            }
+        }
+    }
+    let st = status();
+    if st.get("running").and_then(Value::as_bool) == Some(true) {
+        return Err("DevUI is still running after SIGTERM".into());
+    }
+    let _ = fs::remove_file(root.join(PID_FILE));
+    Ok(st)
+}
+
+pub fn restart() -> Result<Value, String> {
+    let _ = stop()?;
+    // Give OEM qtui & framebuffer/backlight a brief moment to settle before re-acquiring.
+    std::thread::sleep(Duration::from_millis(300));
+    match start() {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            std::thread::sleep(Duration::from_millis(500));
+            start()
+        }
+    }
+}
+
+pub fn set_autostart(enabled: bool) -> Result<Value, String> {
+    let root = dir();
+    if !root.is_dir() {
+        return Err(format!("DevUI directory does not exist: {}", root.display()));
+    }
+    write_atomic(&root.join(AUTOSTART_FILE), if enabled { b"1\n" } else { b"0\n" })?;
+    Ok(status())
+}
+
+pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
+    let root = dir();
+    if !root.is_dir() {
+        return Err(format!("DevUI directory does not exist: {}", root.display()));
+    }
+    let clear = params
+        .get("clear")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (mut dim, mut blur) = read_wallpaper_cfg(&root);
+    if let Some(d) = params.get("dim").and_then(Value::as_i64) {
+        if !(0..=85).contains(&d) {
+            return Err("dim must be 0..85".into());
+        }
+        dim = d;
+    }
+    if let Some(b) = params.get("blur").and_then(Value::as_i64) {
+        if !(0..=100).contains(&b) {
+            return Err("blur must be 0..100".into());
+        }
+        blur = b;
+    }
+
+    if clear {
+        let _ = fs::remove_file(root.join(WALLPAPER_PNG));
+        let _ = fs::remove_file(root.join(WALLPAPER_JPG));
+        let _ = fs::remove_file(root.join(WALLPAPER_CFG));
+    } else {
+        if let Some(b64) = params.get("image_base64").and_then(Value::as_str) {
+            let trimmed = b64.trim();
+            let raw_b64 = trimmed
+                .split_once(",")
+                .filter(|(head, _)| head.starts_with("data:image/"))
+                .map(|(_, data)| data)
+                .unwrap_or(trimmed);
+            let bytes = BASE64
+                .decode(raw_b64.as_bytes())
+                .map_err(|_| "invalid base64 image payload".to_owned())?;
+            if bytes.len() < 16 || bytes.len() > MAX_WALLPAPER_BYTES {
+                return Err(format!(
+                    "wallpaper image size must be 16..{} bytes",
+                    MAX_WALLPAPER_BYTES
+                ));
+            }
+            let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+            let is_jpg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+            if !is_png && !is_jpg {
+                return Err("wallpaper must be a valid PNG or JPEG image".into());
+            }
+            let (keep_name, drop_name) = if is_png {
+                (WALLPAPER_PNG, WALLPAPER_JPG)
+            } else {
+                (WALLPAPER_JPG, WALLPAPER_PNG)
+            };
+            write_atomic(&root.join(keep_name), &bytes)?;
+            let _ = fs::remove_file(root.join(drop_name));
+        } else if current_wallpaper(&root).is_none() {
+            return Err("image_base64 or clear=true is required".into());
+        }
+        let cfg = format!("dim={dim}\nblur={blur}\n");
+        write_atomic(&root.join(WALLPAPER_CFG), cfg.as_bytes())?;
+    }
+
+    #[cfg(unix)]
+    {
+        // Notify the running DevUI main process via SIGUSR1 for instant live reload.
+        let pids = find_pids(&root);
+        if let Some(&main_pid) = pids.first() {
+            let _ = send_signal(main_pid, libc::SIGUSR1);
+        }
+    }
+    Ok(status())
+}
+
+/// Called once at `zwrt-datad` startup (U50 Pro only): if DevUI is installed,
+/// `autostart=1`, not disabled, and not already running, spawn it asynchronously
+/// after a brief boot settle so it never blocks `zwrt-datad` startup.
+pub fn spawn_autostart_if_enabled(disabled: bool) {
+    if disabled
+        || std::env::var("ZWRT_DATAD_DISABLE_DEVUI")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    {
+        return;
+    }
+    let root = dir();
+    if !is_regular_no_symlink(&root.join(BIN_NAME))
+        || !is_regular_no_symlink(&root.join(START_SCRIPT))
+        || !read_autostart(&root)
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        // Wait briefly for local datad HTTP & OEM qtui to settle after boot.
+        for attempt in 0..10 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let cur = dir();
+            if !read_autostart(&cur) || !find_pids(&cur).is_empty() {
+                return;
+            }
+            if tokio::task::spawn_blocking(start).await.ok().and_then(Result::ok).is_some() {
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallpaper_and_autostart_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("u50-devui-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        unsafe { std::env::set_var("ZWRT_DATAD_DEVUI_DIR", &tmp) };
+
+        let s0 = status();
+        assert_eq!(s0["installed"], false);
+        assert_eq!(s0["autostart"], false);
+        assert_eq!(s0["wallpaper"]["custom"], false);
+
+        let s1 = set_autostart(true).unwrap();
+        assert_eq!(s1["autostart"], true);
+
+        // Reject invalid header
+        assert!(wallpaper_set(&json!({"image_base64": BASE64.encode(b"not-a-png-file-at-all")})).is_err());
+
+        // Accept valid PNG header + custom dim/blur
+        let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        fake_png.extend_from_slice(&[0u8; 32]);
+        let s2 = wallpaper_set(&json!({
+            "image_base64": BASE64.encode(&fake_png),
+            "dim": 40,
+            "blur": 60
+        }))
+        .unwrap();
+        assert_eq!(s2["wallpaper"]["custom"], true);
+        assert_eq!(s2["wallpaper"]["format"], "png");
+        assert_eq!(s2["wallpaper"]["dim"], 40);
+        assert_eq!(s2["wallpaper"]["blur"], 60);
+
+        // Clear restores default
+        let s3 = wallpaper_set(&json!({"clear": true})).unwrap();
+        assert_eq!(s3["wallpaper"]["custom"], false);
+
+        let _ = fs::remove_dir_all(&tmp);
+        unsafe { std::env::remove_var("ZWRT_DATAD_DEVUI_DIR") };
+    }
+}

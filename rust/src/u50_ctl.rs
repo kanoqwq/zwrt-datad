@@ -188,6 +188,13 @@ pub const CONTROLS: &[&str] = &[
     "signal.stream.start",
     "signal.stream.stop",
     "signal.stream.status",
+    // Optional local U50 Pro screen UI (zwrt-devui) supervision & wallpaper control.
+    "devui.status",
+    "devui.start",
+    "devui.stop",
+    "devui.restart",
+    "devui.autostart.set",
+    "devui.wallpaper.set",
 ];
 
 pub const READ_ACTIONS: &[&str] = &[
@@ -195,6 +202,7 @@ pub const READ_ACTIONS: &[&str] = &[
     "wifi.status",
     "wifi.dual_band_status",
     "device.options.status",
+    "devui.status",
     "apn.list",
     "client.access",
     "neighbor.list",
@@ -1697,6 +1705,10 @@ impl Ctl {
         )
     }
 
+    pub fn is_u50pro(&self) -> bool {
+        self.collector.model == crate::u50::Model::U50Pro
+    }
+
     /// Original-firmware counterparts of the mainline local read actions.
     /// Wi-Fi keys and APN credentials remain absent even on the local API.
     pub async fn read_model(&self, action: &str, params: &Value) -> Outcome {
@@ -1716,6 +1728,11 @@ impl Ctl {
                     "BandSteeringSwitch":if enabled {"1"} else {"0"}}))
             }),
             "device.options.status" => self.device_options_status().await,
+            "devui.status" => Ok(if self.is_u50pro() {
+                crate::u50_devui::status()
+            } else {
+                crate::u50_devui::unsupported_status()
+            }),
             "neighbor.list" => self.neighbor_list().await,
             "apn.list" => self.apn_panel_config().await.map(|config| {
                 let profiles = |key: &str| {
@@ -1939,6 +1956,45 @@ impl Ctl {
             "sleep.set" => self.sleep_set(params).await,
             "power.low_current.set" => self.low_current_set(params).await,
             "nfc.set" => self.nfc_set(params).await,
+            "devui.start" if self.is_u50pro() => {
+                match tokio::task::spawn_blocking(crate::u50_devui::start).await {
+                    Ok(Ok(value)) => Outcome::Ok(value),
+                    Ok(Err(error)) => Outcome::Failed(error),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                }
+            }
+            "devui.stop" if self.is_u50pro() => {
+                match tokio::task::spawn_blocking(crate::u50_devui::stop).await {
+                    Ok(Ok(value)) => Outcome::Ok(value),
+                    Ok(Err(error)) => Outcome::Failed(error),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                }
+            }
+            "devui.restart" if self.is_u50pro() => {
+                match tokio::task::spawn_blocking(crate::u50_devui::restart).await {
+                    Ok(Ok(value)) => Outcome::Ok(value),
+                    Ok(Err(error)) => Outcome::Failed(error),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                }
+            }
+            "devui.autostart.set" if self.is_u50pro() => {
+                match params.get("enabled").and_then(Value::as_bool) {
+                    Some(enabled) => match crate::u50_devui::set_autostart(enabled) {
+                        Ok(value) => Outcome::Ok(value),
+                        Err(error) => Outcome::Failed(error),
+                    },
+                    None => Outcome::Invalid("enabled must be boolean".into()),
+                }
+            }
+            "devui.wallpaper.set" if self.is_u50pro() => {
+                let p = params.clone();
+                match tokio::task::spawn_blocking(move || crate::u50_devui::wallpaper_set(&p)).await
+                {
+                    Ok(Ok(value)) => Outcome::Ok(value),
+                    Ok(Err(error)) => Outcome::Invalid(error),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                }
+            }
             "neighbor.set" => match params.get("enabled").and_then(Value::as_bool) {
                 Some(enabled) => self.neighbor_set(enabled).await,
                 None => Outcome::Invalid("enabled must be boolean".into()),

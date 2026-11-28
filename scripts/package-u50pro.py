@@ -13,11 +13,13 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def render_installer(binary, version, base_url=""):
+def render_installer(binary, version, base_url="", devui_sha256="", devui_bytes=0):
     if len(binary) < 64 or binary[:6] != b"\x7fELF\x01\x01" or binary[18:20] != b"\x28\x00":
         raise ValueError("expected ELF32 little-endian ARM binary")
     if not re.fullmatch(r"(?:99999|\d+\.\d+\.\d+)", version):
         raise ValueError("invalid version")
+    if devui_sha256 and not re.fullmatch(r"[0-9a-f]{64}", devui_sha256):
+        raise ValueError("invalid devui sha256")
     if base_url:
         url = urlsplit(base_url)
         if (url.scheme not in ("http", "https") or not url.hostname or url.username or url.password
@@ -29,6 +31,8 @@ def render_installer(binary, version, base_url=""):
         "SHA256": hashlib.sha256(binary).hexdigest(),
         "BYTES": str(len(binary)),
         "VERSION": version,
+        "DEVUI_SHA256": devui_sha256,
+        "DEVUI_BYTES": str(int(devui_bytes) if devui_sha256 else 0),
         "SERVICE": (ROOT / "scripts/u50pro-service.sh").read_text(encoding="utf-8").rstrip(),
         "TRANSACTION": (ROOT / "scripts/u50pro-deploy-transaction.sh").read_text(encoding="utf-8").rstrip(),
     }
@@ -59,6 +63,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "build/deploy_kano")
     parser.add_argument("--base-url", default="", help="HTTP(S) directory; otherwise pass DATAD_BASE_URL at install time")
     parser.add_argument("--tiny-downloader", type=Path, help="Also generate a pinned bootstrap embedding this u50get-tiny ELF")
+    parser.add_argument("--devui-bundle", type=Path, default=None, help="Optional zwrt-devui-u50pro.tar.gz bundle to include")
     args = parser.parse_args()
     binary = args.binary.read_bytes()
     version = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["datad"]["version"]
@@ -66,11 +71,21 @@ def main():
     digest = hashlib.sha256(binary).hexdigest()
     if provenance["sha256"] != digest or provenance["version"] != version:
         raise ValueError("binary/provenance/version mismatch; rebuild before packaging")
-    installer = render_installer(binary, version, args.base_url)
+    devui_sha = ""
+    devui_bytes = 0
+    devui_data = None
+    if args.devui_bundle:
+        devui_data = args.devui_bundle.read_bytes()
+        devui_sha = hashlib.sha256(devui_data).hexdigest()
+        devui_bytes = len(devui_data)
+    installer = render_installer(binary, version, args.base_url, devui_sha, devui_bytes)
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "zwrt-datad-armv7").write_bytes(binary)
     (args.output / "install-datad.sh").write_bytes(installer.encode("utf-8"))
     names = ["zwrt-datad-armv7", "install-datad.sh"]
+    if devui_data is not None:
+        (args.output / "zwrt-devui-u50pro.tar.gz").write_bytes(devui_data)
+        names.append("zwrt-devui-u50pro.tar.gz")
     if args.tiny_downloader:
         bootstrap = render_bootstrap(installer, args.tiny_downloader.read_bytes(), args.base_url)
         (args.output / 'bootstrap-u50pro.sh').write_bytes(bootstrap.encode('utf-8'))
@@ -81,7 +96,7 @@ def main():
     base_url = args.base_url.rstrip("/") or "https://YOUR-SERVER/datad/u50pro"
     readme = f"""U50 Pro / MU5120 部署包 — {version}
 
-将 install-datad.sh 和 zwrt-datad-armv7 一起上传到同一个 HTTP(S) 目录。
+将 install-datad.sh 和 zwrt-datad-armv7{' 以及 zwrt-devui-u50pro.tar.gz' if devui_data is not None else ''} 一起上传到同一个 HTTP(S) 目录。
 不要复制任何设备配置、密码文件或抓包。SHA256SUMS 和 build-info.json 供核验。
 
 在目标设备的 root shell 中执行（不是在电脑 PowerShell 中）：
@@ -104,6 +119,8 @@ App：ZWRT 模式，设备局域网 IP（通常 192.168.0.1），端口 9461，a
 """
     if "web-ui" in provenance.get("features", []):
         readme += "\n本包内置网页版，安装后访问 http://设备IP:9461/ui/，使用设备管理账号密码登录。\n网页默认开启；需要禁用时在服务启动参数中加入 --disable-web-ui。原 API 接口继续可用。\n"
+    if devui_data is not None:
+        readme += "\n本包已附带可选屏幕 UI（zwrt-devui-u50pro.tar.gz）：安装 datad 后会自动部署到 /cache/zwrt-devui-u50pro-app 并开启自启；可在网页控制台「设置 → 屏幕 UI (DevUI)」随时启停或更换壁纸。如需跳过屏幕 UI 安装，可设置 DATAD_SKIP_DEVUI=1。\n"
     (args.output / "使用说明.txt").write_bytes(readme.encode("utf-8"))
     print(f"Packaged {version} ({digest}) into {args.output}")
 

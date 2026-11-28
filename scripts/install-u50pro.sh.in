@@ -7,7 +7,10 @@ DEFAULT_BASE_URL='@BASE_URL@'
 EXPECTED_SHA='@SHA256@'
 EXPECTED_BYTES=@BYTES@
 EXPECTED_VERSION='@VERSION@'
+DEVUI_SHA='@DEVUI_SHA256@'
+DEVUI_BYTES=@DEVUI_BYTES@
 DIR=/cache/zwrt-datad
+DEVUI_DIR=/cache/zwrt-devui-u50pro-app
 BASE_URL=${DATAD_BASE_URL:-${1:-$DEFAULT_BASE_URL}}
 BASE_URL=${BASE_URL%/}
 die() { echo "install-datad: $*" >&2; exit 1; }
@@ -30,14 +33,18 @@ done
 mkdir -p "$DIR"
 [ ! -e "$DIR/.deploy-lock" ] || die 'another deployment holds the lock; inspect it before retrying'
 required_kb=$(( (EXPECTED_BYTES * 3 + 4194304 + 1023) / 1024 ))
+if [ -n "$DEVUI_SHA" ] && [ "${DATAD_SKIP_DEVUI:-0}" != 1 ]; then
+    required_kb=$(( required_kb + (DEVUI_BYTES * 2 + 25165824 + 1023) / 1024 ))
+fi
 free_kb=$(df -Pk "$DIR" | tail -1 | awk '{print $4}')
 case "$free_kb" in ''|*[!0-9]*) die 'cannot determine free space' ;; esac
 [ "$free_kb" -ge "$required_kb" ] || die "need at least $required_kb KiB free in /cache"
 STAGE=$(mktemp -d "$DIR/.deploy.XXXXXX")
 echo "[1/4] Downloading zwrt-datad $EXPECTED_VERSION"
 echo "Deployment logs: $STAGE"
-download_binary() {
-    url=$BASE_URL/zwrt-datad-armv7
+download_url() {
+    url=$1
+    dest=$2
     if [ -n "${DATAD_DOWNLOADER:-}" ]; then
         attempt=1
         while :; do
@@ -47,7 +54,7 @@ download_binary() {
             elif [ -n "${DATAD_CA_FILE:-}" ]; then
                 set -- "$url" "$DATAD_CA_FILE"
             else set -- "$url"; fi
-            if "$DATAD_DOWNLOADER" "$@" > "$STAGE/zwrt-datad.download"; then return 0; else rc=$?; fi
+            if "$DATAD_DOWNLOADER" "$@" > "$dest"; then return 0; else rc=$?; fi
             echo "Download failed (libcurl exit $rc)" >&2
             [ "$attempt" -lt 3 ] || return "$rc"
             attempt=$((attempt + 1))
@@ -56,13 +63,56 @@ download_binary() {
         set -- -4fL --retry 3 --connect-timeout 15 --max-time 600 --proto '=http,https' --proto-redir '=http,https'
         if [ "${DATAD_TLS_INSECURE:-0}" = 1 ]; then set -- "$@" --insecure
         elif [ -n "${DATAD_CA_FILE:-}" ]; then set -- "$@" --cacert "$DATAD_CA_FILE"; fi
-        curl "$@" "$url" -o "$STAGE/zwrt-datad.download"
+        curl "$@" "$url" -o "$dest"
     fi
 }
-if ! download_binary; then
+if ! download_url "$BASE_URL/zwrt-datad-armv7" "$STAGE/zwrt-datad.download"; then
     rm -f "$STAGE/zwrt-datad.download"
     die 'download failed; installed service unchanged'
 fi
+install_optional_devui() {
+    [ -n "$DEVUI_SHA" ] && [ "${DATAD_SKIP_DEVUI:-0}" != 1 ] || return 0
+    echo '[DevUI] Downloading optional U50 Pro screen UI bundle...'
+    if ! download_url "$BASE_URL/zwrt-devui-u50pro.tar.gz" "$STAGE/devui.tar.gz"; then
+        echo '[DevUI] Warning: download failed; datad remains active.' >&2
+        rm -f "$STAGE/devui.tar.gz"
+        return 0
+    fi
+    if [ "$(wc -c < "$STAGE/devui.tar.gz" | tr -d ' ')" != "$DEVUI_BYTES" ] ||
+       ! printf '%s  %s\n' "$DEVUI_SHA" "$STAGE/devui.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+        echo '[DevUI] Warning: bundle digest mismatch; skipping screen UI install.' >&2
+        rm -f "$STAGE/devui.tar.gz"
+        return 0
+    fi
+    [ ! -L "$DEVUI_DIR" ] || { echo '[DevUI] Warning: refusing symlinked DevUI directory.' >&2; return 0; }
+    mkdir -p "$DEVUI_DIR" "$STAGE/devui"
+    if ! tar -xzf "$STAGE/devui.tar.gz" -C "$STAGE/devui"; then
+        echo '[DevUI] Warning: failed to extract DevUI bundle.' >&2
+        rm -rf "$STAGE/devui" "$STAGE/devui.tar.gz"
+        return 0
+    fi
+    if [ -f "$STAGE/devui/DEVUI-SHA256SUMS" ] && ! (cd "$STAGE/devui" && sha256sum -c DEVUI-SHA256SUMS >/dev/null 2>&1); then
+        echo '[DevUI] Warning: inner DevUI manifest check failed.' >&2
+        rm -rf "$STAGE/devui" "$STAGE/devui.tar.gz"
+        return 0
+    fi
+    for p in $(pidof zwrt-devui-u50pro 2>/dev/null || true); do kill -TERM "$p" 2>/dev/null || true; done
+    sleep 2
+    for f in zwrt-devui-u50pro start_u50pro.sh NotoSansSC.ttf NotoSansSC-OFL.txt eosd-assets.bin DEVUI-SHA256SUMS; do
+        if [ -f "$STAGE/devui/$f" ]; then
+            cp "$STAGE/devui/$f" "$DEVUI_DIR/$f.new"
+            case "$f" in zwrt-devui-u50pro|start_u50pro.sh) chmod 755 "$DEVUI_DIR/$f.new" ;; *) chmod 644 "$DEVUI_DIR/$f.new" ;; esac
+            mv -f "$DEVUI_DIR/$f.new" "$DEVUI_DIR/$f"
+        fi
+    done
+    [ -f "$DEVUI_DIR/autostart" ] || printf '1\n' > "$DEVUI_DIR/autostart"
+    rm -rf "$STAGE/devui" "$STAGE/devui.tar.gz"
+    if [ -x "$DEVUI_DIR/zwrt-devui-u50pro" ] && [ -x "$DEVUI_DIR/start_u50pro.sh" ]; then
+        echo '[DevUI] Installed to /cache/zwrt-devui-u50pro-app; launching screen UI...'
+        nohup setsid sh "$DEVUI_DIR/start_u50pro.sh" --seconds 0 --allow-controls </dev/null >/dev/null 2>"$DEVUI_DIR/devui.log" &
+        sleep 2
+    fi
+}
 echo '[2/4] Checking size, SHA-256, architecture and version'
 [ "$(wc -c < "$STAGE/zwrt-datad.download" | tr -d ' ')" = "$EXPECTED_BYTES" ] || die 'binary size mismatch; installed service unchanged'
 printf '%s  %s\n' "$EXPECTED_SHA" "$STAGE/zwrt-datad.download" | sha256sum -c - || die 'SHA-256 mismatch; installed service unchanged'
@@ -113,6 +163,7 @@ while [ "$i" -lt 90 ]; do
             case "$result" in
                 'SUCCESS: session;'*) echo 'No boot autostart: after reboot run sh /cache/zwrt-datad/start.sh' ;;
             esac
+            install_optional_devui
             exit 0 ;;
         FAILED*)
             cat "$STAGE/deploy.log" >&2 || true

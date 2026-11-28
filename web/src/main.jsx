@@ -39,6 +39,7 @@ import {
   Tooltip,
   UnstyledButton,
   createTheme,
+  useComputedColorScheme,
   useMantineColorScheme,
 } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
@@ -60,10 +61,11 @@ import {
   FolderOpen,
   LayoutDashboard,
   LogOut,
+  Moon,
   Radio,
   RefreshCw,
   ShieldAlert,
-  SunMoon,
+  Sun,
   Wifi,
   Zap,
   Settings,
@@ -134,6 +136,7 @@ const ForwardPage = lazyExport(
   "ForwardPage",
 );
 const NmsPage = lazyExport(() => import("./nms-page.jsx"), "NmsPage");
+const DevuiPage = lazyExport(() => import("./devui-page.jsx"), "DevuiPage");
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem"].map((name) => [
     name.toLowerCase(),
@@ -206,6 +209,7 @@ const pages = [
     ["ota", "datad 更新"],
     ["nms", "NMS 远程管理"],
     ["oem", "官方后台避让"],
+    ["devui", "屏幕 UI (DevUI)"],
   ].map(([id, label]) => ({
     id,
     label,
@@ -225,6 +229,7 @@ function PageContent({ page }) {
     signal: SignalPage,
     forward: ForwardPage,
     nms: NmsPage,
+    devui: DevuiPage,
     ...settingsPages,
     ...automationPages,
     ...toolsPages,
@@ -383,6 +388,73 @@ function Brand({ large = false }) {
     </Group>
   );
 }
+function ThemeToggle({ compact = false }) {
+  const { setColorScheme } = useMantineColorScheme();
+  const computed = useComputedColorScheme("light", {
+    getInitialValueInEffect: true,
+  });
+  const isDark = computed === "dark";
+  const iconSize = compact ? 14 : 15;
+  const pad = compact ? "3px 6px" : "4px 7px";
+  const label = isDark
+    ? "当前：夜间模式（点击切换白天）"
+    : "当前：白天模式（点击切换夜间）";
+
+  return (
+    <Tooltip label={label}>
+      <UnstyledButton
+        type="button"
+        aria-label={label}
+        aria-pressed={isDark}
+        onClick={() => setColorScheme(isDark ? "light" : "dark")}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 2,
+          padding: 2,
+          borderRadius: 999,
+          border: isDark
+            ? "1px solid rgba(148, 163, 184, 0.24)"
+            : "1px solid rgba(15, 23, 42, 0.12)",
+          background: isDark
+            ? "rgba(255, 255, 255, 0.05)"
+            : "rgba(15, 23, 42, 0.04)",
+          cursor: "pointer",
+          transition: "background 150ms ease, border-color 150ms ease",
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: pad,
+            borderRadius: 999,
+            background: !isDark ? "rgba(245, 158, 11, 0.18)" : "transparent",
+            color: !isDark ? "#d97706" : "rgba(148, 163, 184, 0.55)",
+            transition: "all 150ms ease",
+          }}
+        >
+          <Sun size={iconSize} strokeWidth={!isDark ? 2.2 : 1.7} />
+        </span>
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: pad,
+            borderRadius: 999,
+            background: isDark ? "rgba(99, 102, 241, 0.26)" : "transparent",
+            color: isDark ? "#a5b4fc" : "rgba(100, 116, 139, 0.55)",
+            transition: "all 150ms ease",
+          }}
+        >
+          <Moon size={iconSize} strokeWidth={isDark ? 2.2 : 1.7} />
+        </span>
+      </UnstyledButton>
+    </Tooltip>
+  );
+}
 function Login({ api, onConnected }) {
   const preferences = useMemo(() => createLoginPreferences(api.base), [api]);
   const [saved] = useState(() => preferences.read());
@@ -399,7 +471,6 @@ function Login({ api, onConnected }) {
   const attempt = useRef(null),
     alive = useRef(true),
     autoAttempted = useRef(false);
-  const { toggleColorScheme } = useMantineColorScheme();
   async function submit(event, service = false, auto = false) {
     event?.preventDefault();
     if (attempt.current) return;
@@ -529,14 +600,7 @@ function Login({ api, onConnected }) {
               <Text size="xs" c="dimmed" visibleFrom="md">
                 欢迎使用 datad
               </Text>
-              <ActionIcon
-                variant="subtle"
-                color="gray"
-                aria-label="切换明暗主题"
-                onClick={toggleColorScheme}
-              >
-                <SunMoon size={19} />
-              </ActionIcon>
+              <ThemeToggle />
             </Group>
             <Box>
               <Title order={2} fw={600} fz={27}>
@@ -706,8 +770,7 @@ function App() {
       allowNavigation,
       visible: dialogVisible,
     } = useDialogs(),
-    services = useRef(),
-    { toggleColorScheme } = useMantineColorScheme();
+    services = useRef();
   if (!services.current) {
     const api = new Client(new URL("./", location.href), () =>
       logout("会话已过期，请重新登录"),
@@ -1008,16 +1071,7 @@ function App() {
                   </Text>
                 </Group>
                 <div className="header-divider" />
-                <Tooltip label="切换明暗主题">
-                  <ActionIcon
-                    variant="subtle"
-                    color="gray"
-                    aria-label="切换明暗主题"
-                    onClick={toggleColorScheme}
-                  >
-                    <SunMoon size={17} />
-                  </ActionIcon>
-                </Tooltip>
+                <ThemeToggle compact />
                 <Tooltip label="退出登录">
                   <ActionIcon
                     variant="subtle"
