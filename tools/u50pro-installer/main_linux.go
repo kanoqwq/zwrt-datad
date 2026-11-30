@@ -105,7 +105,7 @@ func preflight() error {
 }
 
 func install(base, local, devuiLocal string, skipDevui, checkOnly bool) error {
-	fmt.Printf("U50 Pro installer r3 / datad %s\n[1/5] Checking device...\n", release.Version)
+	fmt.Printf("U50 Pro installer r4 / datad %s\n[1/5] Checking device...\n", release.Version)
 	if err := preflight(); err != nil {
 		return err
 	}
@@ -212,6 +212,56 @@ func copyAtomicFile(src, dst string, mode os.FileMode) error {
 	return os.Rename(tmp, dst)
 }
 
+// MkdirAll does not repair an existing directory's owner or mode. DevUI refuses
+// directories writable by other users; normalize this directory, never /cache.
+func prepareDevuiDirectory(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	defer f.Close()
+	if err := f.Chown(os.Geteuid(), os.Getegid()); err != nil {
+		return err
+	}
+	return f.Chmod(0700)
+}
+
+func devuiProcessRunning(root, proc string) bool {
+	data, err := os.ReadFile(filepath.Join(root, "devui.pid"))
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 1 {
+		return false
+	}
+	// The launcher shell contains the UI directory in argv, but is not the UI.
+	exe, err := os.Readlink(filepath.Join(proc, strconv.Itoa(pid), "exe"))
+	return err == nil && exe == filepath.Join(root, "zwrt-devui-u50pro")
+}
+
+func waitForDevui(root string, duration time.Duration) bool {
+	deadline := time.Now().Add(duration)
+	var since time.Time
+	for time.Now().Before(deadline) {
+		if devuiProcessRunning(root, "/proc") {
+			if since.IsZero() {
+				since = time.Now()
+			} else if time.Since(since) >= time.Second {
+				return true
+			}
+		} else {
+			since = time.Time{}
+		}
+		time.Sleep(125 * time.Millisecond)
+	}
+	return false
+}
+
 func installOptionalDevui(base, devuiLocal, stage string) {
 	fmt.Println("[DevUI] Obtaining optional U50 Pro screen UI bundle...")
 	bundlePath := filepath.Join(stage, "devui.tar.gz")
@@ -233,8 +283,8 @@ func installOptionalDevui(base, devuiLocal, stage string) {
 		fmt.Fprintf(os.Stderr, "[DevUI] Warning: cannot inspect DevUI directory: %v\n", err)
 		return
 	}
-	if err := os.MkdirAll(devuiInstallDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "[DevUI] Warning: cannot create DevUI directory: %v\n", err)
+	if err := prepareDevuiDirectory(devuiInstallDir); err != nil {
+		fmt.Fprintf(os.Stderr, "[DevUI] Warning: cannot secure DevUI directory: %v; datad remains active.\n", err)
 		return
 	}
 	if err := os.MkdirAll(extractDir, 0700); err != nil {
@@ -282,11 +332,20 @@ func installOptionalDevui(base, devuiLocal, stage string) {
 		_ = os.WriteFile(autostart, []byte("1\n"), 0644)
 	}
 	fmt.Println("[DevUI] Installed to /cache/zwrt-devui-u50pro-app; launching screen UI...")
-	if localDatadControl("devui.start") {
+	if !localDatadControl("devui.start") {
+		_, _ = runCommand(10*time.Second, "sh", "-c", "nohup setsid sh /cache/zwrt-devui-u50pro-app/start_u50pro.sh --seconds 0 --allow-controls </dev/null >/dev/null 2>/cache/zwrt-devui-u50pro-app/devui.log &")
+	}
+	if waitForDevui(devuiInstallDir, 5*time.Second) {
 		fmt.Println("[DevUI] Screen UI is running.")
 		return
 	}
-	_, _ = runCommand(10*time.Second, "sh", "-c", "nohup setsid sh /cache/zwrt-devui-u50pro-app/start_u50pro.sh --seconds 0 --allow-controls </dev/null >/dev/null 2>/cache/zwrt-devui-u50pro-app/devui.log & sleep 2")
+	fmt.Fprintln(os.Stderr, "[DevUI] Warning: screen UI did not stay running; datad remains active. Log: /cache/zwrt-devui-u50pro-app/devui.log")
+	if data, err := os.ReadFile(filepath.Join(devuiInstallDir, "devui.log")); err == nil {
+		if len(data) > 4096 {
+			data = data[len(data)-4096:]
+		}
+		fmt.Fprintln(os.Stderr, strings.TrimSpace(string(data)))
+	}
 }
 
 func prepareStage(stage string) error {

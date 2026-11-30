@@ -16,6 +16,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-deploy-kano.ps
 bootstrap、六条分段命令、Go 安装器及 Windows 离线 ADB 包。全部核验成功后
 才替换 `build/deploy_kano/`。过程不连接设备、不安装、不上传、不发布 GitHub release。
 
+需要附带 U50 Pro 屏幕 DevUI 时，加 `-WithDevui`：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-deploy-kano.ps1 -WithDevui
+```
+
+默认从 `external/zwrt-devui` 当前检出的子模块版本编译，不会自动追踪远端最新提交。
+可用 `-DevuiDir 'D:\Git\zwrt-devui'` 指定另一个本地源码工作区；`-DevuiBundle` 则直接
+采用已有压缩包，不会重新编译 DevUI。
+
+Go、Shell 和离线 ADB 安装流程都会把 DevUI 自身目录归属设为 root、权限设为 0700，
+修复旧安装遗留的宽松权限；不改 `/cache` 的权限。启动结果核对实际 UI 可执行文件，
+不把启动 shell 当成 UI。可选 UI 失败会显示日志，不影响已安装成功的 datad 服务。
+
 依赖：
 
 - Windows：PowerShell、Node.js/npm（满足 `web/package.json`）、Windows Android platform-tools。

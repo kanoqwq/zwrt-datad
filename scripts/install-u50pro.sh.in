@@ -86,6 +86,11 @@ install_optional_devui() {
     fi
     [ ! -L "$DEVUI_DIR" ] || { echo '[DevUI] Warning: refusing symlinked DevUI directory.' >&2; return 0; }
     mkdir -p "$DEVUI_DIR" "$STAGE/devui"
+    if [ "$(readlink -f "$DEVUI_DIR")" != "$DEVUI_DIR" ] ||
+       ! chown 0:0 "$DEVUI_DIR" || ! chmod 700 "$DEVUI_DIR"; then
+        echo '[DevUI] Warning: cannot secure DevUI directory; datad remains active.' >&2
+        return 0
+    fi
     if ! tar -xzf "$STAGE/devui.tar.gz" -C "$STAGE/devui"; then
         echo '[DevUI] Warning: failed to extract DevUI bundle.' >&2
         rm -rf "$STAGE/devui" "$STAGE/devui.tar.gz"
@@ -110,7 +115,17 @@ install_optional_devui() {
     if [ -x "$DEVUI_DIR/zwrt-devui-u50pro" ] && [ -x "$DEVUI_DIR/start_u50pro.sh" ]; then
         echo '[DevUI] Installed to /cache/zwrt-devui-u50pro-app; launching screen UI...'
         nohup setsid sh "$DEVUI_DIR/start_u50pro.sh" --seconds 0 --allow-controls </dev/null >/dev/null 2>"$DEVUI_DIR/devui.log" &
-        sleep 2
+        sleep 3
+        devui_pid=$(cat "$DEVUI_DIR/devui.pid" 2>/dev/null || true)
+        case "$devui_pid" in ''|*[!0-9]*) devui_pid=0 ;; esac
+        if [ "$devui_pid" -gt 1 ] &&
+           [ "$(readlink "/proc/$devui_pid/exe" 2>/dev/null)" = "$DEVUI_DIR/zwrt-devui-u50pro" ] &&
+           kill -0 "$devui_pid" 2>/dev/null; then
+            echo '[DevUI] Screen UI is running.'
+        else
+            echo '[DevUI] Warning: screen UI did not start; datad remains active.' >&2
+            tail -n 20 "$DEVUI_DIR/devui.log" >&2 || true
+        fi
     fi
 }
 echo '[2/4] Checking size, SHA-256, architecture and version'

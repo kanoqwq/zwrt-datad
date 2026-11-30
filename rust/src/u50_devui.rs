@@ -102,7 +102,7 @@ fn proc_stat_state_and_ppid(pid: i32) -> Option<(char, i32)> {
 }
 
 #[cfg(unix)]
-fn pid_matches_devui(pid: i32) -> bool {
+fn pid_matches_devui(pid: i32, root: &Path) -> bool {
     if pid <= 1 {
         return false;
     }
@@ -112,21 +112,18 @@ fn pid_matches_devui(pid: i32) -> bool {
     {
         return false;
     }
-    let comm_path = format!("/proc/{pid}/comm");
-    if let Ok(comm) = fs::read_to_string(&comm_path) {
-        let name = comm.trim();
-        if name == BIN_NAME || name == "zwrt-devui-u50p" {
-            return true;
-        }
-    }
-    let cmd_path = format!("/proc/{pid}/cmdline");
-    if let Ok(raw) = fs::read(&cmd_path) {
-        let text = String::from_utf8_lossy(&raw);
-        if text.contains(BIN_NAME) {
-            return true;
-        }
-    }
-    false
+    // A shell launching start_u50pro.sh also contains BIN_NAME in its argv.
+    // Match the executable itself, including a running previous file after an
+    // atomic replacement, so wrappers cannot be reported or signalled as UI.
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|exe| devui_executable_matches(&exe, root))
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn devui_executable_matches(exe: &Path, root: &Path) -> bool {
+    let text = exe.as_os_str().to_string_lossy();
+    Path::new(text.strip_suffix(" (deleted)").unwrap_or(&text)) == root.join(BIN_NAME)
 }
 
 /// Returns `(main_pids, guard_pids)` for all live `zwrt-devui-u50pro` processes.
@@ -142,7 +139,7 @@ fn find_split_pids(root: &Path) -> (Vec<i32>, Vec<i32>) {
             fs::read_to_string(&pid_file)
                 .ok()
                 .and_then(|t| t.trim().parse::<i32>().ok())
-                .filter(|&p| pid_matches_devui(p))
+                .filter(|&p| pid_matches_devui(p, root))
         } else {
             None
         }
@@ -162,7 +159,7 @@ fn find_split_pids(root: &Path) -> (Vec<i32>, Vec<i32>) {
             }
             if let Ok(pid) = name.parse::<i32>()
                 && !found.iter().any(|&(p, _)| p == pid)
-                && pid_matches_devui(pid)
+                && pid_matches_devui(pid, root)
                 && let Some((_, ppid)) = proc_stat_state_and_ppid(pid)
             {
                 found.push((pid, ppid));
@@ -277,7 +274,11 @@ pub fn status() -> Value {
     let bin = root.join(BIN_NAME);
     let script = root.join(START_SCRIPT);
     let installed = is_regular_no_symlink(&bin) && is_regular_no_symlink(&script);
-    let pids = if installed { find_pids(&root) } else { Vec::new() };
+    let pids = if installed {
+        find_pids(&root)
+    } else {
+        Vec::new()
+    };
     let running = !pids.is_empty();
     let autostart = read_autostart(&root);
     let (dim, blur) = read_wallpaper_cfg(&root);
@@ -375,9 +376,8 @@ pub fn start() -> Result<Value, String> {
                 format!("DevUI failed to start: {detail}")
             });
         }
-        if !find_pids(&root).is_empty() {
-            break;
-        }
+        // Observe the full startup window; exec alone does not mean that the
+        // directory, font and display checks have succeeded.
         std::thread::sleep(Duration::from_millis(125));
     }
     let _ = std::thread::Builder::new()
@@ -467,16 +467,25 @@ pub fn restart() -> Result<Value, String> {
 pub fn set_autostart(enabled: bool) -> Result<Value, String> {
     let root = dir();
     if !root.is_dir() {
-        return Err(format!("DevUI directory does not exist: {}", root.display()));
+        return Err(format!(
+            "DevUI directory does not exist: {}",
+            root.display()
+        ));
     }
-    write_atomic(&root.join(AUTOSTART_FILE), if enabled { b"1\n" } else { b"0\n" })?;
+    write_atomic(
+        &root.join(AUTOSTART_FILE),
+        if enabled { b"1\n" } else { b"0\n" },
+    )?;
     Ok(status())
 }
 
 pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
     let root = dir();
     if !root.is_dir() {
-        return Err(format!("DevUI directory does not exist: {}", root.display()));
+        return Err(format!(
+            "DevUI directory does not exist: {}",
+            root.display()
+        ));
     }
     let clear = params
         .get("clear")
@@ -577,7 +586,12 @@ pub fn spawn_autostart_if_enabled(disabled: bool) {
             if !read_autostart(&cur) || !find_pids(&cur).is_empty() {
                 return;
             }
-            if tokio::task::spawn_blocking(start).await.ok().and_then(Result::ok).is_some() {
+            if tokio::task::spawn_blocking(start)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some()
+            {
                 return;
             }
         }
@@ -587,6 +601,24 @@ pub fn spawn_autostart_if_enabled(disabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn executable_identity_excludes_launchers_and_other_installations() {
+        let root = Path::new(DEFAULT_DIR);
+        assert!(devui_executable_matches(&root.join(BIN_NAME), root));
+        assert!(devui_executable_matches(
+            &root.join(format!("{BIN_NAME} (deleted)")),
+            root
+        ));
+        for exe in [
+            "/bin/sh",
+            "/usr/bin/zwrt-devui-u50pro",
+            "/cache/zwrt-devui-u50pro-app/start_u50pro.sh",
+        ] {
+            assert!(!devui_executable_matches(Path::new(exe), root));
+        }
+    }
 
     #[test]
     fn wallpaper_and_autostart_roundtrip() {
@@ -604,7 +636,10 @@ mod tests {
         assert_eq!(s1["autostart"], true);
 
         // Reject invalid header
-        assert!(wallpaper_set(&json!({"image_base64": BASE64.encode(b"not-a-png-file-at-all")})).is_err());
+        assert!(
+            wallpaper_set(&json!({"image_base64": BASE64.encode(b"not-a-png-file-at-all")}))
+                .is_err()
+        );
 
         // Accept valid PNG header + custom dim/blur
         let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -623,6 +658,23 @@ mod tests {
         // Clear restores default
         let s3 = wallpaper_set(&json!({"clear": true})).unwrap();
         assert_eq!(s3["wallpaper"]["custom"], false);
+
+        // A wrapper can survive long enough to be mistaken for UI by argv
+        // substring matching, then fail a directory/font/display preflight.
+        // This exercises the actual start API and must return the logged error.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(tmp.join(BIN_NAME), b"fixture").unwrap();
+            let script = tmp.join(START_SCRIPT);
+            fs::write(
+                &script,
+                b"#!/bin/sh\nsleep 0.3\necho 'preflight refused' >&2\nexit 7\n",
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(start().unwrap_err().contains("preflight refused"));
+        }
 
         let _ = fs::remove_dir_all(&tmp);
         unsafe { std::env::remove_var("ZWRT_DATAD_DEVUI_DIR") };

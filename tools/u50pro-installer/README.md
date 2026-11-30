@@ -31,6 +31,13 @@ cd tools/u50pro-installer
 go test ./...
 ```
 
+Installer r4 repairs the optional DevUI directory to the installing root user's
+ownership and mode 0700, including existing installations. It does not change
+`/cache` permissions or weaken DevUI's directory checks. Launch success requires
+the PID file to identify the installed executable and stay active; a launcher
+shell or successful HTTP request alone is insufficient. Failed optional UI
+startup prints its log and leaves the verified datad service running.
+
 The Go supervisor starts its worker with a new session and independent log
 descriptors, avoiding a remote shell background launch. Disconnecting ADB after
 the worker starts does not cancel deployment. The worker runs the existing
