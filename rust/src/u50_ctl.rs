@@ -231,6 +231,10 @@ pub const CONTROLS: &[&str] = &[
     "devui.restart",
     "devui.autostart.set",
     "devui.wallpaper.set",
+    "devui.nes.list",
+    "devui.nes.upload",
+    "devui.nes.delete",
+    "devui.nes.rename",
 ];
 
 pub const READ_ACTIONS: &[&str] = &[
@@ -239,6 +243,7 @@ pub const READ_ACTIONS: &[&str] = &[
     "wifi.dual_band_status",
     "device.options.status",
     "devui.status",
+    "devui.nes.list",
     "apn.list",
     "client.access",
     "neighbor.list",
@@ -1797,6 +1802,11 @@ impl Ctl {
             } else {
                 crate::u50_devui::unsupported_status()
             }),
+            "devui.nes.list" => Ok(if self.is_u50pro() {
+                crate::u50_devui::nes_list()
+            } else {
+                json!({"dir": "", "count": 0, "total_bytes": 0, "max_rom_bytes": 0, "roms": []})
+            }),
             "neighbor.list" => self.neighbor_list().await,
             "apn.list" => self.apn_panel_config().await.map(|config| {
                 let profiles = |key: &str| {
@@ -2054,6 +2064,30 @@ impl Ctl {
                 let p = params.clone();
                 match tokio::task::spawn_blocking(move || crate::u50_devui::wallpaper_set(&p)).await
                 {
+                    Ok(Ok(value)) => Outcome::Ok(value),
+                    Ok(Err(error)) => Outcome::Invalid(error),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                }
+            }
+            "devui.nes.upload" if self.is_u50pro() => {
+                let p = params.clone();
+                match tokio::task::spawn_blocking(move || crate::u50_devui::nes_upload(&p)).await {
+                    Ok(Ok(value)) => Outcome::Ok(value),
+                    Ok(Err(error)) => Outcome::Invalid(error),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                }
+            }
+            "devui.nes.delete" if self.is_u50pro() => {
+                let p = params.clone();
+                match tokio::task::spawn_blocking(move || crate::u50_devui::nes_delete(&p)).await {
+                    Ok(Ok(value)) => Outcome::Ok(value),
+                    Ok(Err(error)) => Outcome::Invalid(error),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                }
+            }
+            "devui.nes.rename" if self.is_u50pro() => {
+                let p = params.clone();
+                match tokio::task::spawn_blocking(move || crate::u50_devui::nes_rename(&p)).await {
                     Ok(Ok(value)) => Outcome::Ok(value),
                     Ok(Err(error)) => Outcome::Invalid(error),
                     Err(error) => Outcome::Failed(error.to_string()),

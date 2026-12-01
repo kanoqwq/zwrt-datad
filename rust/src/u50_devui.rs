@@ -25,6 +25,10 @@ const WALLPAPER_PNG: &str = "wallpaper.png";
 const WALLPAPER_JPG: &str = "wallpaper.jpg";
 const WALLPAPER_CFG: &str = "wallpaper.cfg";
 const MAX_WALLPAPER_BYTES: usize = 2 * 1024 * 1024;
+const NES_ROMS_SUBDIR: &str = "roms";
+const MAX_NES_ROM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NES_ROMS: usize = 128;
+const MAX_NES_FILENAME_BYTES: usize = 92;
 const DEFAULT_DIM: i64 = 28;
 const DEFAULT_BLUR: i64 = 46;
 
@@ -556,6 +560,276 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
     Ok(status())
 }
 
+fn sanitize_nes_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("filename is required".into());
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+        || trimmed.starts_with('.')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("invalid ROM filename".into());
+    }
+    let normalized = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".nes") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.nes")
+    };
+    let stem = &normalized[..normalized.len() - 4];
+    if stem.trim().is_empty() || normalized.len() > MAX_NES_FILENAME_BYTES {
+        return Err("ROM filename must be 1..88 bytes plus .nes".into());
+    }
+    Ok(normalized)
+}
+
+fn parse_ines_header(header: &[u8]) -> Option<(u16, u32, u32)> {
+    if header.len() < 16 || &header[0..4] != b"NES\x1a" {
+        return None;
+    }
+    let is_nes2 = (header[7] & 0x0C) == 0x08;
+    let (mapper, prg_units, chr_units) = if is_nes2 {
+        let m = ((header[6] as u16) >> 4)
+            | ((header[7] as u16) & 0xF0)
+            | (((header[8] as u16) & 0x0F) << 8);
+        let p = (header[4] as u32) | (((header[9] as u32) & 0x0F) << 8);
+        let c = (header[5] as u32) | (((header[9] as u32) & 0xF0) << 4);
+        (m, p, c)
+    } else {
+        let dirty = (header[12] | header[13] | header[14] | header[15]) != 0;
+        let m = if dirty {
+            (header[6] as u16) >> 4
+        } else {
+            ((header[6] as u16) >> 4) | ((header[7] as u16) & 0xF0)
+        };
+        (m, header[4] as u32, header[5] as u32)
+    };
+    Some((mapper, prg_units * 16, chr_units * 8))
+}
+
+fn nes_companion_files(roms_dir: &Path, stem: &str) -> [PathBuf; 4] {
+    [
+        roms_dir.join(format!("{stem}.s1.nessave")),
+        roms_dir.join(format!("{stem}.s2.nessave")),
+        roms_dir.join(format!("{stem}.s3.nessave")),
+        roms_dir.join(format!("{stem}.sav")),
+    ]
+}
+
+fn nes_list_in(root: &Path) -> Value {
+    let roms_dir = root.join(NES_ROMS_SUBDIR);
+    let mut rows: Vec<(String, Value, u64)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&roms_dir) {
+        for entry in entries.flatten() {
+            let fname = match entry.file_name().into_string() {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if fname.starts_with('.')
+                || fname.len() < 5
+                || !fname[fname.len() - 4..].eq_ignore_ascii_case(".nes")
+            {
+                continue;
+            }
+            let path = entry.path();
+            if !is_regular_no_symlink(&path) {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let bytes = meta.len();
+            if bytes < 16 {
+                continue;
+            }
+            let stem = &fname[..fname.len() - 4];
+            let mut hdr = [0u8; 16];
+            let parsed = fs::File::open(&path)
+                .ok()
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut hdr).ok())
+                .and_then(|_| parse_ines_header(&hdr));
+            let companions = nes_companion_files(&roms_dir, stem);
+            let mut save_slots: Vec<u8> = Vec::new();
+            for (idx, p) in companions[..3].iter().enumerate() {
+                if is_regular_no_symlink(p) {
+                    save_slots.push((idx + 1) as u8);
+                }
+            }
+            let has_sram = is_regular_no_symlink(&companions[3]);
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            rows.push((
+                fname.clone(),
+                json!({
+                    "file": fname,
+                    "name": stem,
+                    "bytes": bytes,
+                    "mapper": parsed.map(|v| v.0),
+                    "prg_kb": parsed.map(|v| v.1),
+                    "chr_kb": parsed.map(|v| v.2),
+                    "save_slots": save_slots,
+                    "has_sram": has_sram,
+                    "modified_at": modified,
+                }),
+                bytes,
+            ));
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.truncate(MAX_NES_ROMS);
+    let total_bytes: u64 = rows.iter().map(|r| r.2).sum();
+    let roms: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
+    json!({
+        "dir": roms_dir.display().to_string(),
+        "count": roms.len(),
+        "total_bytes": total_bytes,
+        "max_rom_bytes": MAX_NES_ROM_BYTES,
+        "roms": roms,
+    })
+}
+
+pub fn nes_list() -> Value {
+    nes_list_in(&dir())
+}
+
+fn nes_upload_in(root: &Path, params: &Value) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "DevUI directory does not exist: {}",
+            root.display()
+        ));
+    }
+    let raw_name = params
+        .get("filename")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "filename is required".to_owned())?;
+    let filename = sanitize_nes_filename(raw_name)?;
+    let b64 = params
+        .get("data_base64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "data_base64 is required".to_owned())?;
+    let trimmed = b64.trim();
+    let raw_b64 = trimmed
+        .split_once(",")
+        .filter(|(head, _)| head.starts_with("data:"))
+        .map(|(_, data)| data)
+        .unwrap_or(trimmed);
+    let bytes = BASE64
+        .decode(raw_b64.as_bytes())
+        .map_err(|_| "invalid base64 ROM payload".to_owned())?;
+    if bytes.len() < 16 || bytes.len() > MAX_NES_ROM_BYTES {
+        return Err(format!(
+            "ROM size must be 16..{} bytes",
+            MAX_NES_ROM_BYTES
+        ));
+    }
+    if parse_ines_header(&bytes[..16]).is_none() {
+        return Err("file is not a valid iNES (.nes) ROM (missing NES\\x1A header)".into());
+    }
+    let roms_dir = root.join(NES_ROMS_SUBDIR);
+    fs::create_dir_all(&roms_dir).map_err(|e| format!("create roms dir failed: {e}"))?;
+    let target = roms_dir.join(&filename);
+    let overwrite = params
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !overwrite && fs::symlink_metadata(&target).is_ok() {
+        return Err(format!("ROM already exists: {filename}"));
+    }
+    if fs::symlink_metadata(&target)
+        .map(|m| !m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return Err("refusing to overwrite non-regular file".into());
+    }
+    write_atomic(&target, &bytes)?;
+    Ok(nes_list_in(root))
+}
+
+pub fn nes_upload(params: &Value) -> Result<Value, String> {
+    nes_upload_in(&dir(), params)
+}
+
+fn nes_delete_in(root: &Path, params: &Value) -> Result<Value, String> {
+    let raw_name = params
+        .get("filename")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "filename is required".to_owned())?;
+    let filename = sanitize_nes_filename(raw_name)?;
+    let delete_saves = params
+        .get("delete_saves")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let roms_dir = root.join(NES_ROMS_SUBDIR);
+    let target = roms_dir.join(&filename);
+    if !is_regular_no_symlink(&target) {
+        return Err(format!("ROM not found: {filename}"));
+    }
+    fs::remove_file(&target).map_err(|e| format!("delete ROM failed: {e}"))?;
+    if delete_saves {
+        let stem = &filename[..filename.len() - 4];
+        for p in nes_companion_files(&roms_dir, stem) {
+            if is_regular_no_symlink(&p) {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    Ok(nes_list_in(root))
+}
+
+pub fn nes_delete(params: &Value) -> Result<Value, String> {
+    nes_delete_in(&dir(), params)
+}
+
+fn nes_rename_in(root: &Path, params: &Value) -> Result<Value, String> {
+    let from = sanitize_nes_filename(
+        params
+            .get("from")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "from filename is required".to_owned())?,
+    )?;
+    let to = sanitize_nes_filename(
+        params
+            .get("to")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "to filename is required".to_owned())?,
+    )?;
+    if from == to {
+        return Ok(nes_list_in(root));
+    }
+    let roms_dir = root.join(NES_ROMS_SUBDIR);
+    let src = roms_dir.join(&from);
+    let dst = roms_dir.join(&to);
+    if !is_regular_no_symlink(&src) {
+        return Err(format!("ROM not found: {from}"));
+    }
+    if fs::symlink_metadata(&dst).is_ok() {
+        return Err(format!("target ROM already exists: {to}"));
+    }
+    fs::rename(&src, &dst).map_err(|e| format!("rename ROM failed: {e}"))?;
+    let from_stem = &from[..from.len() - 4];
+    let to_stem = &to[..to.len() - 4];
+    let src_comp = nes_companion_files(&roms_dir, from_stem);
+    let dst_comp = nes_companion_files(&roms_dir, to_stem);
+    for (s, d) in src_comp.iter().zip(dst_comp.iter()) {
+        if is_regular_no_symlink(s) && fs::symlink_metadata(d).is_err() {
+            let _ = fs::rename(s, d);
+        }
+    }
+    Ok(nes_list_in(root))
+}
+
+pub fn nes_rename(params: &Value) -> Result<Value, String> {
+    nes_rename_in(&dir(), params)
+}
+
 /// Called once at `zwrt-datad` startup (U50 Pro only): if DevUI is installed,
 /// `autostart=1`, not disabled, and not already running, spawn it asynchronously
 /// after a brief boot settle so it never blocks `zwrt-datad` startup.
@@ -678,5 +952,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
         unsafe { std::env::remove_var("ZWRT_DATAD_DEVUI_DIR") };
+    }
+
+    #[test]
+    fn nes_rom_upload_list_rename_delete_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("zwrt-devui-nes-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Reject invalid header & path traversal
+        assert!(nes_upload_in(
+            &tmp,
+            &json!({"filename": "../evil.nes", "data_base64": BASE64.encode(b"NES\x1a\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")})
+        ).is_err());
+        assert!(nes_upload_in(
+            &tmp,
+            &json!({"filename": "bad.nes", "data_base64": BASE64.encode(b"NOT_A_VALID_NES_FILE")})
+        ).is_err());
+
+        // Valid NROM (Mapper 0, 32KB PRG, 8KB CHR)
+        let mut rom = vec![0u8; 16 + 32];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 2; // 32KB PRG
+        rom[5] = 1; // 8KB CHR
+        rom[6] = 0x41; // Mapper 4 low nibble (MMC3)
+        let listed = nes_upload_in(
+            &tmp,
+            &json!({"filename": "超级玛丽3.nes", "data_base64": BASE64.encode(&rom)}),
+        )
+        .unwrap();
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["roms"][0]["name"], "超级玛丽3");
+        assert_eq!(listed["roms"][0]["mapper"], 4);
+        assert_eq!(listed["roms"][0]["prg_kb"], 32);
+        assert_eq!(listed["roms"][0]["chr_kb"], 8);
+
+        // Companion save slot 1 detected & moved on rename
+        fs::write(tmp.join("roms/超级玛丽3.s1.nessave"), b"save-fixture").unwrap();
+        let renamed = nes_rename_in(
+            &tmp,
+            &json!({"from": "超级玛丽3.nes", "to": "SMB3"}),
+        )
+        .unwrap();
+        assert_eq!(renamed["roms"][0]["file"], "SMB3.nes");
+        assert_eq!(renamed["roms"][0]["save_slots"], json!([1]));
+        assert!(tmp.join("roms/SMB3.s1.nessave").is_file());
+
+        // Delete removes ROM and companion save
+        let after = nes_delete_in(&tmp, &json!({"filename": "SMB3.nes", "delete_saves": true})).unwrap();
+        assert_eq!(after["count"], 0);
+        assert!(!tmp.join("roms/SMB3.s1.nessave").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

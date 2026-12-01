@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  ActionIcon,
   Alert,
   Badge,
   Box,
@@ -8,21 +9,28 @@ import {
   Slider,
   Stack,
   Switch,
+  Table,
   Text,
+  TextInput,
+  Tooltip,
 } from "@mantine/core";
 import {
+  Check,
+  Gamepad2,
   Image as ImageIcon,
   Monitor,
+  Pencil,
   Play,
   RotateCcw,
   Square,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { formatBytes } from "../core.js";
 import { useOperation, usePageApi, useResource } from "./hooks.jsx";
 import { LoadState, RefreshButton } from "./forms.jsx";
-import { InfoGrid, Panel, useServices } from "./ui.jsx";
+import { InfoGrid, Panel, notify, useServices } from "./ui.jsx";
 
 const SCREEN_W = 240;
 const SCREEN_H = 320;
@@ -63,6 +71,319 @@ function renderCoverToDataUrl(file) {
     };
     img.src = url;
   });
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === "string" ? reader.result : "";
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function NesRomManager({ api, installed }) {
+  const { ask } = useServices();
+  const romInputRef = useRef(null);
+  const romsRes = useResource(
+    () => (installed ? api.control("devui.nes.list", {}) : Promise.resolve(null)),
+    [installed],
+  );
+  const [busy, setBusy] = useState(false);
+  const [uploadText, setUploadText] = useState("");
+  const [editingFile, setEditingFile] = useState("");
+  const [editingName, setEditingName] = useState("");
+
+  const data = romsRes.data;
+  const roms = data?.roms ?? [];
+  const maxBytes = data?.max_rom_bytes || 4 * 1024 * 1024;
+
+  async function onPickRoms(e) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (!files.length) return;
+    setBusy(true);
+    let okCount = 0;
+    let lastError = "";
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        setUploadText(`上传中 (${i + 1}/${files.length})…`);
+        if (f.size < 16 || f.size > maxBytes) {
+          lastError = `${f.name} 大小超出限制（最大 ${formatBytes(maxBytes)}）`;
+          continue;
+        }
+        try {
+          const data_base64 = await readFileAsBase64(f);
+          const next = await api.control("devui.nes.upload", {
+            filename: f.name,
+            data_base64,
+            overwrite: true,
+          });
+          romsRes.setData(next);
+          okCount++;
+        } catch (err) {
+          lastError = `${f.name}: ${err?.message || "上传失败"}`;
+        }
+      }
+      if (okCount > 0 && !lastError) {
+        notify(`已上传 ${okCount} 个 NES ROM（在屏幕 ROM 列表点「刷新」即可游玩）`);
+      } else if (okCount > 0) {
+        notify(`已上传 ${okCount} 个，部分失败：${lastError}`, true);
+      } else if (lastError) {
+        notify(lastError, true);
+      }
+    } finally {
+      setUploadText("");
+      setBusy(false);
+    }
+  }
+
+  async function submitRename(origFile) {
+    const trimmed = editingName.trim();
+    if (!trimmed) {
+      notify("名称不能为空", true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const next = await api.control("devui.nes.rename", {
+        from: origFile,
+        to: trimmed,
+      });
+      romsRes.setData(next);
+      setEditingFile("");
+      setEditingName("");
+      notify("ROM 及配套存档已重命名");
+    } catch (err) {
+      notify(err?.message || "重命名失败", true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmDelete(rom) {
+    const hasSaves = (rom.save_slots?.length ?? 0) > 0 || rom.has_sram;
+    const confirmed = await ask({
+      title: "删除 NES ROM",
+      confirm: "确认删除",
+      confirmColor: "red",
+      cancel: "取消",
+      body: (
+        <Text size="sm">
+          确定删除 <strong>{rom.file}</strong>（{formatBytes(rom.bytes)}）
+          {hasSaves ? " 以及该游戏的全部即时存档 / 电池存档" : ""}吗？
+        </Text>
+      ),
+    });
+    if (!confirmed) return;
+    setBusy(true);
+    try {
+      const next = await api.control("devui.nes.delete", {
+        filename: rom.file,
+        delete_saves: true,
+      });
+      romsRes.setData(next);
+      notify(`已删除 ${rom.file}`);
+    } catch (err) {
+      notify(err?.message || "删除失败", true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Panel
+      compact
+      title="NES 游戏 ROM 管理"
+      icon={Gamepad2}
+      right={
+        <Group gap="xs" wrap="wrap">
+          <Badge size="sm" variant="light" color={roms.length ? "blue" : "gray"}>
+            {roms.length} 个 ROM · {formatBytes(data?.total_bytes ?? 0)}
+          </Badge>
+          <RefreshButton resource={romsRes} disabled={busy || !installed} />
+          <Button
+            size="xs"
+            leftSection={<Upload size={14} />}
+            disabled={!installed || busy}
+            loading={busy && !!uploadText}
+            onClick={() => romInputRef.current?.click()}
+          >
+            {uploadText || "上传 .nes ROM"}
+          </Button>
+        </Group>
+      }
+    >
+      <input
+        ref={romInputRef}
+        type="file"
+        accept=".nes,.NES"
+        multiple
+        style={{ display: "none" }}
+        onChange={onPickRoms}
+      />
+      <Stack gap="xs">
+        <Text size="xs" c="dimmed">
+          支持批量上传标准 iNES / NES 2.0（.nes，单个最大 {formatBytes(maxBytes)}，共支持 195 种 Mapper）。存放路径：{data?.dir || "/cache/zwrt-devui-u50pro-app/roms"}，上传后在屏幕端「小游戏 → NES 模拟器」点刷新即可游玩。
+        </Text>
+        <LoadState resource={romsRes}>
+          {roms.length === 0 ? (
+            <Alert color="gray" p="xs">
+              暂无外部 ROM。点击右上角「上传 .nes ROM」批量导入（未上传时，屏幕端也可先运行内置的 2A03 双指测试 ROM）。
+            </Alert>
+          ) : (
+            <Table.ScrollContainer minWidth={420}>
+              <Table fz="xs" striped highlightOnHover verticalSpacing={6}>
+                <Table.Thead>
+                  <Table.Tr>
+                    <Table.Th>游戏名称</Table.Th>
+                    <Table.Th>规格</Table.Th>
+                    <Table.Th>存档</Table.Th>
+                    <Table.Th ta="right">大小</Table.Th>
+                    <Table.Th ta="right" w={92}>
+                      操作
+                    </Table.Th>
+                  </Table.Tr>
+                </Table.Thead>
+                <Table.Tbody>
+                  {roms.map((rom) => {
+                    const isEditing = editingFile === rom.file;
+                    const slots = rom.save_slots ?? [];
+                    return (
+                      <Table.Tr key={rom.file}>
+                        <Table.Td>
+                          {isEditing ? (
+                            <Group gap={4} wrap="nowrap">
+                              <TextInput
+                                size="xs"
+                                value={editingName}
+                                disabled={busy}
+                                onChange={(e) => setEditingName(e.currentTarget.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") submitRename(rom.file);
+                                  else if (e.key === "Escape") {
+                                    setEditingFile("");
+                                    setEditingName("");
+                                  }
+                                }}
+                                style={{ minWidth: 140 }}
+                              />
+                              <ActionIcon
+                                size="sm"
+                                variant="light"
+                                color="teal"
+                                disabled={busy}
+                                aria-label="保存名称"
+                                onClick={() => submitRename(rom.file)}
+                              >
+                                <Check size={14} />
+                              </ActionIcon>
+                              <ActionIcon
+                                size="sm"
+                                variant="subtle"
+                                color="gray"
+                                disabled={busy}
+                                aria-label="取消重命名"
+                                onClick={() => {
+                                  setEditingFile("");
+                                  setEditingName("");
+                                }}
+                              >
+                                <X size={14} />
+                              </ActionIcon>
+                            </Group>
+                          ) : (
+                            <Text size="xs" fw={600}>
+                              {rom.name}
+                            </Text>
+                          )}
+                        </Table.Td>
+                        <Table.Td>
+                          <Group gap={4} wrap="wrap">
+                            {rom.mapper != null ? (
+                              <Badge size="xs" variant="light" color="cyan">
+                                Mapper {rom.mapper}
+                              </Badge>
+                            ) : (
+                              <Badge size="xs" variant="light" color="gray">
+                                未知头
+                              </Badge>
+                            )}
+                            {rom.prg_kb != null && (
+                              <Text size="xs" c="dimmed">
+                                {rom.prg_kb}K{rom.chr_kb ? `+${rom.chr_kb}K` : " CHR-RAM"}
+                              </Text>
+                            )}
+                          </Group>
+                        </Table.Td>
+                        <Table.Td>
+                          <Group gap={4} wrap="wrap">
+                            {slots.map((s) => (
+                              <Badge key={s} size="xs" variant="light" color="teal">
+                                槽位 {s}
+                              </Badge>
+                            ))}
+                            {rom.has_sram && (
+                              <Badge size="xs" variant="light" color="grape">
+                                SRAM
+                              </Badge>
+                            )}
+                            {!slots.length && !rom.has_sram && (
+                              <Text size="xs" c="dimmed">
+                                —
+                              </Text>
+                            )}
+                          </Group>
+                        </Table.Td>
+                        <Table.Td ta="right" style={{ fontVariantNumeric: "tabular-nums" }}>
+                          {formatBytes(rom.bytes)}
+                        </Table.Td>
+                        <Table.Td ta="right">
+                          <Group gap={4} justify="flex-end" wrap="nowrap">
+                            <Tooltip label="重命名">
+                              <ActionIcon
+                                size="sm"
+                                variant="subtle"
+                                disabled={busy || isEditing}
+                                aria-label={`重命名 ${rom.name}`}
+                                onClick={() => {
+                                  setEditingFile(rom.file);
+                                  setEditingName(rom.name);
+                                }}
+                              >
+                                <Pencil size={14} />
+                              </ActionIcon>
+                            </Tooltip>
+                            <Tooltip label="删除">
+                              <ActionIcon
+                                size="sm"
+                                variant="subtle"
+                                color="red"
+                                disabled={busy}
+                                aria-label={`删除 ${rom.name}`}
+                                onClick={() => confirmDelete(rom)}
+                              >
+                                <Trash2 size={14} />
+                              </ActionIcon>
+                            </Tooltip>
+                          </Group>
+                        </Table.Td>
+                      </Table.Tr>
+                    );
+                  })}
+                </Table.Tbody>
+              </Table>
+            </Table.ScrollContainer>
+          )}
+        </LoadState>
+      </Stack>
+    </Panel>
+  );
 }
 
 export function DevuiPage() {
@@ -376,6 +697,8 @@ export function DevuiPage() {
             </Group>
           </Stack>
         </Panel>
+
+        <NesRomManager api={api} installed={installed} />
       </LoadState>
     </Stack>
   );

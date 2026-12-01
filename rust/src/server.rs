@@ -965,7 +965,10 @@ impl App {
             .route("/ubus", get(ubus_list))
             .route("/ubus/list", get(ubus_list))
             .route("/ubus/call", post(ubus_call))
-            .route("/control", post(control));
+            .route(
+                "/control",
+                post(control).layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+            );
         router = router.merge(efs_router(self.clone()));
         router = router
             .route("/ota/app", get(ota_app_status))
