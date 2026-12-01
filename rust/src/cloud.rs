@@ -706,6 +706,12 @@ async fn session(
                         }
                         continue;
                     }
+                    if let Some(app) = &app {
+                        // U50 idles without full polling. Sample only when a
+                        // connected NMS client actually needs a report. Bound
+                        // it so a slow OEM backend cannot starve heartbeats.
+                        let _ = tokio::time::timeout(Duration::from_secs(8), app.ensure_u50_fresh()).await;
+                    }
                     let snapshot = state_rx.borrow().clone();
                     if let Some(app) = &app
                         && let Some(result) = app.cloud_update_result().await {
@@ -774,6 +780,9 @@ async fn session(
                 if let Some(app) = &app
                     && let Some(result) = app.cloud_update_result().await {
                         let _ = publish(&client, format!("{}/command/result", root(config)), result).await;
+                }
+                if let Some(app) = &app {
+                    let _ = tokio::time::timeout(Duration::from_secs(8), app.ensure_u50_fresh()).await;
                 }
                 let snapshot = state_rx.borrow_and_update().clone();
                 if report(&client, config, &snapshot, &status, webshell_available, app.is_some()).await.is_err() {

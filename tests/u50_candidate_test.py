@@ -99,6 +99,11 @@ esac
         ip = Path(tmp) / "ip"
         ip.write_text('''#!/bin/sh
 case "$*" in
+  "-o addr show")
+    echo '11: bridge0    inet 192.168.0.1/24 brd 192.168.0.255 scope global bridge0'
+    echo '12: rmnet_data0    inet 10.38.1.22/30 scope global rmnet_data0'
+    echo '12: rmnet_data0    inet6 2001:db8::5/64 scope global'
+    ;;
   *"-4 addr show dev bridge0"*) echo '11: bridge0    inet 192.168.0.1/24 brd 192.168.0.255 scope global bridge0\\ valid_lft forever' ;;
   *"-4 addr show dev rmnet_data0"*) echo '12: rmnet_data0    inet 10.38.1.22/30 scope global rmnet_data0\\ valid_lft forever' ;;
   *"-6 addr show dev rmnet_data0"*) echo '12: rmnet_data0    inet6 2001:db8::5/64 scope global \\ valid_lft forever' ;;
@@ -132,6 +137,17 @@ printf 'Station b8:d4:bc:00:00:01 (on wlan0)\\nStation aa:bb:cc:00:11:22 (on wla
         assert state["qos"]["ambr_dl"] == "64.000" and state["qos"]["ambr_ul"] == "32.000"
         assert state["qos"]["available"] is True
         assert state["battery"]["percent"] == 66
+        # Stopping OEM Qt can leave cfg at a historical percentage. A valid
+        # calibrated sysfs reading wins; invalid/missing calibration keeps the
+        # existing cfg contract rather than substituting raw fuel-gauge data.
+        capacity = root / "sys/class/power_supply/battery_zte/capacity_mbb"
+        capacity.write_text("75\n")
+        calibrated = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15, check=True)
+        assert json.loads(calibrated.stdout)["battery"]["percent"] == 75
+        capacity.write_text("101\n")
+        invalid = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15, check=True)
+        assert json.loads(invalid.stdout)["battery"]["percent"] == 66
+        capacity.unlink()
         assert state["traffic"]["tx_speed"] == 4980
         assert state["wlan"]["enabled"] == 1
         # Live station list (1 real client) wins over the OEM counter (2).

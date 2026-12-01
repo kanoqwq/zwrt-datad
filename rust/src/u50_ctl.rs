@@ -18,7 +18,7 @@ use std::{
     sync::{Mutex as StdMutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 pub struct Ctl {
     collector: Collector,
@@ -26,12 +26,14 @@ pub struct Ctl {
     last: Mutex<Option<Snapshot>>,
     neighbor: Mutex<NeighborState>,
     viewers: StdMutex<ViewDemand>,
+    sampler_wake: Notify,
     apn_gate: Mutex<()>,
     wifi_gate: Mutex<()>,
 }
 
 const VIEW_GRACE: Duration = Duration::from_secs(15);
 const CLIENT_POLL: Duration = Duration::from_secs(5);
+const IDLE_SAMPLE: Duration = Duration::from_secs(5);
 
 /// Only foreground /state reads and actual SSE/remote-panel viewers count.
 /// MQTT telemetry's permanent state subscription must not keep OEM login alive.
@@ -43,6 +45,18 @@ struct ViewDemand {
 }
 
 impl ViewDemand {
+    fn touch(&mut self, now: Instant) -> bool {
+        let first = !self.active(now);
+        self.touched = Some(now);
+        first
+    }
+    fn sample_delay(&self, configured: Duration, now: Instant) -> Duration {
+        if self.active(now) {
+            configured
+        } else {
+            configured.max(IDLE_SAMPLE)
+        }
+    }
     fn active(&self, now: Instant) -> bool {
         self.readers > 0
             || self
@@ -63,11 +77,32 @@ impl ViewDemand {
     }
 }
 
+async fn wait_for_sample(viewers: &StdMutex<ViewDemand>, wake: &Notify, configured: Duration) {
+    // Register before testing demand. A first foreground reader cannot lose its
+    // wakeup between the idle check and the wait; repeated reads don't notify.
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let delay = viewers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sample_delay(configured, Instant::now());
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {},
+        _ = notified => {},
+    }
+}
+
 pub(crate) struct ViewLease<'a>(&'a StdMutex<ViewDemand>);
 
 impl<'a> ViewLease<'a> {
-    fn new(demand: &'a StdMutex<ViewDemand>) -> Self {
-        demand.lock().unwrap_or_else(|e| e.into_inner()).readers += 1;
+    fn new(demand: &'a StdMutex<ViewDemand>, wake: &Notify) -> Self {
+        let mut view = demand.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !view.active(Instant::now());
+        view.readers += 1;
+        if first {
+            wake.notify_one();
+        }
         Self(demand)
     }
 }
@@ -116,6 +151,7 @@ pub fn install(collector: Collector, oem: Bridge) {
         last: Mutex::new(None),
         neighbor: Mutex::new(NeighborState::default()),
         viewers: StdMutex::new(ViewDemand::default()),
+        sampler_wake: Notify::new(),
         apn_gate: Mutex::new(()),
         wifi_gate: Mutex::new(()),
     });
@@ -640,15 +676,36 @@ fn outcome_from(result: Result<Value, String>) -> Outcome {
 }
 
 impl Ctl {
-    pub(crate) fn touch_view(&self) {
-        self.viewers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .touched = Some(Instant::now());
+    pub(crate) fn touch_view(&self) -> bool {
+        let now = Instant::now();
+        let mut demand = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+        let first = demand.touch(now);
+        if first {
+            self.sampler_wake.notify_one();
+        }
+        first
     }
 
     pub(crate) fn watch_view(&self) -> ViewLease<'_> {
-        ViewLease::new(&self.viewers)
+        ViewLease::new(&self.viewers, &self.sampler_wake)
+    }
+
+    pub(crate) async fn wait_for_sample(&self, configured: Duration) {
+        wait_for_sample(&self.viewers, &self.sampler_wake, configured).await;
+    }
+
+    pub(crate) fn viewing(&self) -> bool {
+        self.viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active(Instant::now())
+    }
+
+    pub(crate) async fn background_snapshot(&self) -> Result<Snapshot, String> {
+        self.collector
+            .background_snapshot()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) async fn oem_access_permit(
@@ -1450,12 +1507,12 @@ impl Ctl {
                 Some("1") => (true, true, 1_i64),
                 _ => (false, false, -1_i64),
             };
-        let (nfc_valid, nfc_enabled) =
-            match raw.get("web_wifi_nfc_switch").and_then(Value::as_str) {
-                Some("" | "0") => (true, 0_i64),
-                Some("1") => (true, 1_i64),
-                _ => (false, -1_i64),
-            };
+        let (nfc_valid, nfc_enabled) = match raw.get("web_wifi_nfc_switch").and_then(Value::as_str)
+        {
+            Some("" | "0") => (true, 0_i64),
+            Some("1") => (true, 1_i64),
+            _ => (false, -1_i64),
+        };
         let nfc_flag = match raw.get("web_wifi_nfc_flag").and_then(Value::as_str) {
             Some("2") => 2_i64,
             Some("3") => 3_i64,
@@ -1484,7 +1541,11 @@ impl Ctl {
     async fn sleep_set(&self, params: &Value) -> Outcome {
         let seconds = match integer(params, "seconds") {
             Ok(Some(v @ (-1 | 300 | 600 | 1200 | 1800 | 3600 | 7200))) => v,
-            _ => return Outcome::Invalid("seconds must be -1, 300, 600, 1200, 1800, 3600, or 7200".into()),
+            _ => {
+                return Outcome::Invalid(
+                    "seconds must be -1, 300, 600, 1200, 1800, 3600, or 7200".into(),
+                );
+            }
         };
         let minutes = if seconds == -1 { -1 } else { seconds / 60 };
         let pre = match self.read("wifi_onoff_state,WscModeOption").await {
@@ -1498,7 +1559,10 @@ impl Ctl {
         }
         let target = minutes.to_string();
         if let Err(error) = self
-            .write("SET_WIFI_SLEEP_INFO", &[("sysIdleTimeToSleep", target.clone())])
+            .write(
+                "SET_WIFI_SLEEP_INFO",
+                &[("sysIdleTimeToSleep", target.clone())],
+            )
             .await
         {
             return Outcome::Failed(error);
@@ -1538,7 +1602,7 @@ impl Ctl {
             _ => return Outcome::Invalid("enabled must be 0 or 1".into()),
         };
         let requested_flag = match integer(params, "flag") {
-            Ok(Some(v @ (1 | 2 | 3))) => Some(v),
+            Ok(Some(v @ 1..=3)) => Some(v),
             Ok(None) => None,
             _ => return Outcome::Invalid("flag must be 1, 2, or 3".into()),
         };
@@ -3242,8 +3306,9 @@ mod view_demand_tests {
     #[test]
     fn streaming_lease_survives_grace_and_last_disconnect_releases_demand() {
         let demand = StdMutex::new(ViewDemand::default());
-        let first = ViewLease::new(&demand);
-        let second = ViewLease::new(&demand);
+        let wake = Notify::new();
+        let first = ViewLease::new(&demand, &wake);
+        let second = ViewLease::new(&demand, &wake);
         let later = Instant::now() + Duration::from_secs(3600);
         assert!(demand.lock().unwrap().active(later));
         drop(first);
@@ -3251,5 +3316,56 @@ mod view_demand_tests {
         drop(second);
         assert!(!demand.lock().unwrap().active(later));
         assert!(!demand.lock().unwrap().claim_clients(later));
+    }
+
+    #[test]
+    fn idle_sampling_preserves_foreground_and_custom_intervals() {
+        let mut view = ViewDemand::default();
+        let now = Instant::now();
+        let normal = Duration::from_secs(1);
+        assert_eq!(view.sample_delay(normal, now), IDLE_SAMPLE);
+        assert!(view.touch(now));
+        assert!(!view.touch(now + normal)); // Polling never drives extra samples.
+        assert_eq!(view.sample_delay(normal, now + normal), normal);
+        assert_eq!(
+            view.sample_delay(normal, now + normal + VIEW_GRACE),
+            IDLE_SAMPLE
+        );
+        let slow = Duration::from_secs(10);
+        assert_eq!(view.sample_delay(slow, now + VIEW_GRACE * 2), slow);
+    }
+
+    #[tokio::test]
+    async fn first_view_wakes_idle_wait_without_losing_or_repeating_notifications() {
+        let demand = StdMutex::new(ViewDemand::default());
+        let wake = Notify::new();
+        let wait = wait_for_sample(&demand, &wake, Duration::from_secs(1));
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut wait)
+                .await
+                .is_err()
+        );
+        let first = ViewLease::new(&demand, &wake);
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .unwrap();
+        let second = ViewLease::new(&demand, &wake);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wake.notified())
+                .await
+                .is_err()
+        );
+        drop(first);
+        drop(second);
+        // A viewer arriving before the next wait leaves one coalesced permit.
+        let early = ViewLease::new(&demand, &wake);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_sample(&demand, &wake, Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        drop(early);
     }
 }

@@ -78,6 +78,9 @@ pub fn configure(data_dir: &Path) {
         std::thread::spawn(move || {
             while !SHUTTING_DOWN.load(Ordering::Relaxed) {
                 touch_heartbeat(&heartbeat);
+                if let Ok(mut run) = supervisor().try_lock() {
+                    maintain_worker(&mut run);
+                }
                 if let Ok(mut stream) = stream_supervisor().try_lock() {
                     check_stream_health(&mut stream, &stream_status);
                 }
@@ -85,6 +88,32 @@ pub fn configure(data_dir: &Path) {
             }
         });
     });
+}
+
+/// Supervision must not depend on a foreground state reader. Reuse the
+/// existing heartbeat thread and backoff; don't reread the worker ELF each
+/// second when it has already been materialized and is running.
+fn maintain_worker(run: &mut Supervisor) {
+    if SHUTTING_DOWN.load(Ordering::Relaxed)
+        || !ENABLED.get().copied().unwrap_or(false)
+        || run.data_dir.as_os_str().is_empty()
+    {
+        return;
+    }
+    let Some(blob) = worker_blob() else {
+        return;
+    };
+    maintain_worker_blob(run, blob);
+}
+
+fn maintain_worker_blob(run: &mut Supervisor, blob: &[u8]) {
+    let worker = run.data_dir.join(WORKER_NAME);
+    if run.child.is_none() && materialize_worker(&worker, blob).is_err() {
+        return;
+    }
+    let status = run.data_dir.join(STATUS_NAME);
+    let heartbeat = run.data_dir.join(HEARTBEAT_NAME);
+    ensure_running(run, &worker, &status, &heartbeat);
 }
 
 /// The `signaling` state block; refreshed on every state sample.
@@ -754,6 +783,46 @@ mod tests {
         let value = block();
         assert_eq!(value["enabled"], json!(false));
         assert_eq!(value["reason"], json!("disabled"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn heartbeat_supervises_worker_without_state_requests() {
+        let dir = std::env::temp_dir().join(format!("u50-heartbeat-worker-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut run = Supervisor {
+            data_dir: dir.clone(),
+            child: None,
+            last_spawn: None,
+            backoff: RESPAWN_MIN,
+            restarts: 0,
+        };
+        let blob = b"#!/bin/sh\nexec sleep 60\n";
+        maintain_worker_blob(&mut run, blob);
+        let first = run.child.as_ref().unwrap().id();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        fs::write(
+            dir.join(STATUS_NAME),
+            json!({"state":"running","ts":ts}).to_string(),
+        )
+        .unwrap();
+        run.last_spawn = Some(std::time::Instant::now() - Duration::from_secs(61));
+        maintain_worker_blob(&mut run, blob);
+        assert_eq!(run.child.as_ref().unwrap().id(), first);
+        run.child.as_mut().unwrap().kill().unwrap();
+        run.child.as_mut().unwrap().wait().unwrap();
+        // No call to block()/state collection: the existing heartbeat's own
+        // maintenance step recovers a dead collector and retains backoff.
+        maintain_worker_blob(&mut run, blob);
+        assert_ne!(run.child.as_ref().unwrap().id(), first);
+        assert_eq!(run.restarts, 1);
+        terminate_child(run.child.as_mut().unwrap());
+        fs::remove_file(dir.join(WORKER_NAME)).unwrap();
+        let _ = fs::remove_file(dir.join(STATUS_NAME));
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

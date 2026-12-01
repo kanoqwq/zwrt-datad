@@ -51,6 +51,8 @@ pub(crate) struct Inner {
     snapshot: RwLock<Snapshot>,
     tx: watch::Sender<Snapshot>,
     interval_ms: AtomicU64,
+    refresh_gate: Mutex<()>,
+    refreshed_at: std::sync::Mutex<std::time::Instant>,
     pub(crate) _data_dir: PathBuf,
     identity: crate::identity::Identity,
     efs: crate::efs::Efs,
@@ -81,6 +83,58 @@ struct DeviceSession {
 }
 
 impl App {
+    /// After an idle period, readers receive a fresh complete sample. This
+    /// doesn't acquire a foreground lease for permanent telemetry subscribers.
+    pub(crate) async fn ensure_u50_fresh(&self) {
+        if crate::u50_ctl::get().is_none() {
+            return;
+        }
+        let _refresh = self.inner.refresh_gate.lock().await;
+        let age = self
+            .inner
+            .refreshed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed();
+        let interval = Duration::from_millis(self.inner.interval_ms.load(Ordering::Relaxed));
+        if age >= interval {
+            self.refresh_snapshot_locked().await;
+        }
+    }
+
+    async fn power_battery(&self) -> Option<Value> {
+        if let Some(ctl) = crate::u50_ctl::get() {
+            if let Some(battery) = crate::u50_sys::power_battery() {
+                return Some(battery);
+            }
+            // Older firmware may expose its percentage only through cfg.
+            // Retain the previous cfg + power-supply contract in that case,
+            // still without a full radio/network/system sample.
+            let mut sample = ctl.background_snapshot().await.ok()?;
+            let mut battery = sample.fields.remove("battery")?.as_object()?.clone();
+            for (key, value) in crate::u50_sys::battery_extra() {
+                battery.entry(key).or_insert(value);
+            }
+            Some(Value::Object(battery))
+        } else {
+            self.inner
+                .snapshot
+                .read()
+                .await
+                .fields
+                .get("battery")
+                .cloned()
+        }
+    }
+
+    async fn recovery_snapshot(&self) -> Option<Snapshot> {
+        if let Some(ctl) = crate::u50_ctl::get() {
+            ctl.background_snapshot().await.ok()
+        } else {
+            Some(self.inner.snapshot.read().await.clone())
+        }
+    }
+
     pub(crate) async fn panel_hosts_status(&self) -> Value {
         self.inner.hosts.lock().await.status()
     }
@@ -139,8 +193,11 @@ impl App {
                     }
                     (r.generation, r.config().probe_urls)
                 };
-                let snapshot = app.inner.snapshot.read().await.clone();
-                if !crate::network_recovery::eligible(&snapshot, crate::activity::now()) {
+                let snapshot = app.recovery_snapshot().await;
+                if !snapshot
+                    .as_ref()
+                    .is_some_and(|s| crate::network_recovery::eligible(s, crate::activity::now()))
+                {
                     app.inner.recovery.lock().await.hold();
                     continue;
                 }
@@ -156,10 +213,12 @@ impl App {
                     )
                     .await;
                 }
-                if !crate::network_recovery::eligible(
-                    &*app.inner.snapshot.read().await,
-                    crate::activity::now(),
-                ) {
+                if !app
+                    .recovery_snapshot()
+                    .await
+                    .as_ref()
+                    .is_some_and(|s| crate::network_recovery::eligible(s, crate::activity::now()))
+                {
                     app.inner.recovery.lock().await.hold();
                     continue;
                 }
@@ -265,14 +324,7 @@ impl App {
     }
 
     pub(crate) async fn panel_sms_forward_status(&self) -> Value {
-        let battery = self
-            .inner
-            .snapshot
-            .read()
-            .await
-            .fields
-            .get("battery")
-            .cloned();
+        let battery = self.power_battery().await;
         let mut status = self.inner.sms_forward.lock().await.status();
         if let Some(fields) = status.as_object_mut() {
             fields.insert(
@@ -287,14 +339,7 @@ impl App {
         &self,
         input: SmsForwardUpdate,
     ) -> Result<Value, String> {
-        let battery = self
-            .inner
-            .snapshot
-            .read()
-            .await
-            .fields
-            .get("battery")
-            .cloned();
+        let battery = self.power_battery().await;
         let mut manager = self.inner.sms_forward.lock().await;
         let baseline = if manager.requires_baseline(&input) {
             Some(sms_forward::fresh_baseline().await?)
@@ -312,8 +357,11 @@ impl App {
     }
 
     pub(crate) async fn panel_sms_forward_test(&self) -> Result<Value, String> {
+        if crate::u50_ctl::get().is_some() {
+            self.refresh_snapshot().await;
+        }
         let device_snapshot = self.inner.snapshot.read().await.clone();
-        let battery = device_snapshot.fields.get("battery").cloned();
+        let battery = self.power_battery().await;
         let time_origin = self.inner.cloud.read().await.panel_config()["platform_url"]
             .as_str()
             .unwrap_or_default()
@@ -349,6 +397,9 @@ impl App {
     }
 
     async fn scheduled_device_info_forward(&self) -> Result<(), String> {
+        if crate::u50_ctl::get().is_some() {
+            self.refresh_snapshot().await;
+        }
         let device_snapshot = self.inner.snapshot.read().await.clone();
         let time_origin = self.inner.cloud.read().await.panel_config()["platform_url"]
             .as_str()
@@ -474,6 +525,8 @@ impl App {
                 snapshot: RwLock::new(initial),
                 tx,
                 interval_ms: AtomicU64::new(interval.as_millis() as u64),
+                refresh_gate: Mutex::new(()),
+                refreshed_at: std::sync::Mutex::new(std::time::Instant::now()),
                 cloud: RwLock::new(Cloud::load(&data_dir)),
                 ota: Mutex::new(ota),
                 ota_view,
@@ -515,12 +568,31 @@ impl App {
     fn spawn_sampler(&self) {
         let app = self.clone();
         tokio::spawn(async move {
+            let mut last_history = std::time::Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_millis(
-                    app.inner.interval_ms.load(Ordering::Relaxed),
-                ))
-                .await;
-                app.refresh_snapshot().await;
+                let interval = Duration::from_millis(app.inner.interval_ms.load(Ordering::Relaxed));
+                if let Some(ctl) = crate::u50_ctl::get() {
+                    ctl.wait_for_sample(interval).await;
+                    if ctl.viewing() {
+                        app.refresh_snapshot().await;
+                        if last_history.elapsed() >= Duration::from_secs(300) {
+                            last_history = std::time::Instant::now();
+                        }
+                    } else if last_history.elapsed() >= Duration::from_secs(300) {
+                        // History needs daily counters every five minutes, not
+                        // a fabricated full snapshot containing stale radio data.
+                        if let Ok(snapshot) = ctl.background_snapshot().await {
+                            let mut history = app.inner.history.lock().await;
+                            if history.record(&snapshot) {
+                                app.inner.history_tx.send_replace(history.days());
+                            }
+                            last_history = std::time::Instant::now();
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(interval).await;
+                    app.refresh_snapshot().await;
+                }
             }
         });
     }
@@ -670,8 +742,15 @@ impl App {
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
-                let device_snapshot = app.inner.snapshot.read().await.clone();
-                let battery = device_snapshot.fields.get("battery").cloned();
+                let power_enabled = {
+                    let status = app.inner.sms_forward.lock().await.status();
+                    status["enabled"] == true && status["power_forward_enabled"] == true
+                };
+                let battery = if power_enabled {
+                    app.power_battery().await
+                } else {
+                    None
+                };
                 let time_origin = app.inner.cloud.read().await.panel_config()["platform_url"]
                     .as_str()
                     .unwrap_or_default()
@@ -680,6 +759,10 @@ impl App {
                     let mut manager = app.inner.sms_forward.lock().await;
                     match manager.observe_power(battery.as_ref()) {
                         Ok(Some(message)) => {
+                            if crate::u50_ctl::get().is_some() {
+                                app.refresh_snapshot().await;
+                            }
+                            let device_snapshot = app.inner.snapshot.read().await.clone();
                             let mut details = manager.delivery();
                             details.attach_device_info(&device_snapshot);
                             let result = match manager.reserve_sms(&message) {
@@ -698,7 +781,7 @@ impl App {
                         }
                     }
                 }
-                if app.panel_sms_forward_status().await["enabled"] != true {
+                if app.inner.sms_forward.lock().await.status()["enabled"] != true {
                     continue;
                 }
                 let snapshot = match sms_forward::baseline().await {
@@ -711,7 +794,6 @@ impl App {
                     }
                 };
                 for _ in 0..4 {
-                    let device_snapshot = app.inner.snapshot.read().await.clone();
                     let time_origin = app.inner.cloud.read().await.panel_config()["platform_url"]
                         .as_str()
                         .unwrap_or_default()
@@ -730,6 +812,10 @@ impl App {
                         }
                     };
                     let mut details = manager.delivery();
+                    if crate::u50_ctl::get().is_some() {
+                        app.refresh_snapshot().await;
+                    }
+                    let device_snapshot = app.inner.snapshot.read().await.clone();
                     details.attach_device_info(&device_snapshot);
                     if let Err(error) = manager.reserve_sms(&message) {
                         manager.mark_delivery(&Err(error.clone()));
@@ -762,6 +848,10 @@ impl App {
         });
     }
     async fn refresh_snapshot(&self) {
+        let _refresh = self.inner.refresh_gate.lock().await;
+        self.refresh_snapshot_locked().await;
+    }
+    async fn refresh_snapshot_locked(&self) {
         crate::cooling::tick().await;
         crate::extra_wifi::tick().await;
         let mut next = state::collect(self.inner.interval_ms.load(Ordering::Relaxed)).await;
@@ -794,6 +884,11 @@ impl App {
         } else {
             old.ts = next.ts;
         }
+        *self
+            .inner
+            .refreshed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
     }
     pub async fn serve(
         self,
@@ -1453,8 +1548,10 @@ async fn version() -> Json<DatadVersion> {
     Json(Default::default())
 }
 async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
-    if let Some(ctl) = crate::u50_ctl::get() {
-        ctl.touch_view();
+    if let Some(ctl) = crate::u50_ctl::get()
+        && ctl.touch_view()
+    {
+        app.ensure_u50_fresh().await;
     }
     let mut snapshot = app.snapshot().await;
     if let Some(ctl) = crate::u50_ctl::get() {
@@ -1473,6 +1570,7 @@ async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
     Json(snapshot)
 }
 async fn usb_status(State(app): State<App>) -> Json<Value> {
+    app.ensure_u50_fresh().await;
     Json(
         app.snapshot()
             .await
@@ -1542,6 +1640,7 @@ async fn events(State(app): State<App>) -> Response {
             .into_response();
     };
     let viewer = crate::u50_ctl::get().map(|ctl| ctl.watch_view());
+    app.ensure_u50_fresh().await;
     let stream = WatchStream::new(app.inner.tx.subscribe()).map(move |v| {
         let _keep_permit_alive = &permit;
         let _keep_viewer_alive = &viewer;
@@ -2687,6 +2786,7 @@ async fn traffic_history_get(
     )
 }
 async fn lan_view(app: &App) -> Value {
+    app.ensure_u50_fresh().await;
     crate::lan::settings(
         &*app.inner.snapshot.read().await,
         crate::u50_ctl::get().is_some(),
@@ -3037,6 +3137,7 @@ async fn ota_app_install(
         candidate
     };
     tokio::spawn(async move {
+        app.ensure_u50_fresh().await;
         let snapshot = serde_json::to_value(app.snapshot().await).unwrap_or(Value::Null);
         let mut manager = app.inner.ota.lock().await;
         if let Err(error) = manager.install(&candidate, &snapshot, true).await {
@@ -3104,6 +3205,7 @@ async fn ota_update(State(app): State<App>) -> Response {
     }
     let task = app.clone();
     tokio::spawn(async move {
+        task.ensure_u50_fresh().await;
         let snapshot = serde_json::to_value(task.snapshot().await).unwrap_or(Value::Null);
         let mut manager = task.inner.ota.lock().await;
         match manager.check().await {

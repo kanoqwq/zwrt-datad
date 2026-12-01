@@ -196,6 +196,31 @@ pub fn battery_extra() -> Map<String, Value> {
     battery_extra_with(|name, file| read(&format!("/sys/class/power_supply/{name}/{file}")))
 }
 
+/// Notification-only sample, without the voltage/current/thermal reads needed
+/// by a foreground system page. Prefer the OEM's calibrated percentage.
+pub(crate) fn power_battery() -> Option<Value> {
+    power_battery_with(|name, file| read(&format!("/sys/class/power_supply/{name}/{file}")))
+}
+
+pub(crate) fn calibrated_percent() -> Option<i64> {
+    read_i64("/sys/class/power_supply/battery_zte/capacity_mbb")
+        .filter(|value| (0..=100).contains(value))
+}
+
+fn power_battery_with(ps: impl Fn(&str, &str) -> Option<String>) -> Option<Value> {
+    // Standard capacity can differ from the OEM's calibrated percentage.
+    // Without calibration, the caller retains its legacy cfg-based source.
+    let percent = ps("battery_zte", "capacity_mbb")?
+        .parse::<i64>()
+        .ok()
+        .filter(|value| (0..=100).contains(value))?;
+    let (status, charging) = ["battery_zte", "battery"].iter().find_map(|s| {
+        let text = ps(s, "status")?;
+        Some((text.clone(), charging_status(&text)?))
+    })?;
+    Some(json!({"percent":percent,"charging":charging,"status":status}))
+}
+
 /// Match the mainline `battery.charging` contract (Linux power-supply status),
 /// rather than turning every state other than charging into discharging.
 fn charging_status(text: &str) -> Option<i64> {
@@ -297,19 +322,27 @@ fn parse_addr(text: &str) -> Option<(IpAddr, u32)> {
     Some((address.parse().ok()?, prefix.parse().ok()?))
 }
 
-/// Global-scope addresses of one interface from `ip -o addr show dev X`.
-async fn addresses(dev: &str, family: &str) -> Vec<Value> {
+/// Fetch all interfaces once, rather than forking ip separately for LAN, WAN4
+/// and WAN6. Family, interface and scope filtering stay identical.
+async fn address_dump() -> String {
     let program = tool("ZWRT_DATAD_U50_IP_BIN", "/sbin/ip");
-    let Ok(raw) = command::run(
-        &program,
-        ["-o", family, "addr", "show", "dev", dev],
-        Duration::from_secs(2),
-    )
-    .await
+    let Ok(raw) = command::run(&program, ["-o", "addr", "show"], Duration::from_secs(2)).await
     else {
-        return Vec::new();
+        return String::new();
     };
-    parse_addresses(&String::from_utf8_lossy(&raw), family == "-4")
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+fn addresses_for(text: &str, dev: &str, v4: bool) -> Vec<Value> {
+    text.lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|name| name.split('@').next() == Some(dev))
+        })
+        .flat_map(|line| parse_addresses(line, v4))
+        .take(4)
+        .collect()
 }
 
 fn parse_addresses(text: &str, v4: bool) -> Vec<Value> {
@@ -360,9 +393,10 @@ pub async fn interfaces(cfg: &BTreeMap<String, String>) -> Value {
         .get("wan_v4_dev_name")
         .map_or("rmnet_data0", String::as_str);
     let wan6_dev = cfg.get("wan_v6_dev_name").map_or(wan4_dev, String::as_str);
-    let lan4 = addresses(lan_dev, "-4").await;
-    let wan4 = addresses(wan4_dev, "-4").await;
-    let wan6 = addresses(wan6_dev, "-6").await;
+    let addresses = address_dump().await;
+    let lan4 = addresses_for(&addresses, lan_dev, true);
+    let wan4 = addresses_for(&addresses, wan4_dev, true);
+    let wan6 = addresses_for(&addresses, wan6_dev, false);
     let iface = |dev: &str, proto: &str, ipv4: Vec<Value>, ipv6: Vec<Value>, dns: Vec<Value>| {
         json!({
             "up": iface_up(dev) && (!ipv4.is_empty() || !ipv6.is_empty()),
@@ -618,6 +652,75 @@ mod tests {
             vec![json!({"address":"2408:8418:6380:4f5a::1","mask":64})]
         );
         assert!(parse_addresses(v4, false).is_empty());
+    }
+
+    #[test]
+    fn notification_sample_uses_calibrated_percent_without_reading_current_or_temperature() {
+        let sample = power_battery_with(|s, f| match (s, f) {
+            ("battery_zte", "capacity_mbb") => Some("33".into()),
+            ("battery_zte", "status") => None,
+            ("battery", "status") => Some("Discharging".into()),
+            _ => panic!("unnecessary read {s}/{f}"),
+        })
+        .unwrap();
+        assert_eq!(
+            sample,
+            json!({"percent":33,"charging":2,"status":"Discharging"})
+        );
+        for (raw, valid) in [
+            ("0", true),
+            ("100", true),
+            ("101", false),
+            ("-1", false),
+            ("bad", false),
+        ] {
+            let sample = power_battery_with(|_, f| match f {
+                "capacity" | "capacity_mbb" => Some(raw.into()),
+                "status" => Some("Full".into()),
+                _ => panic!("unexpected read"),
+            });
+            assert_eq!(sample.is_some(), valid);
+            if valid {
+                assert_eq!(sample.unwrap()["charging"], 4);
+            }
+        }
+        assert!(power_battery_with(|_, _| None).is_none());
+        assert!(
+            power_battery_with(|_, f| Some(
+                if f.contains("capacity") {
+                    "33"
+                } else {
+                    "invalid"
+                }
+                .into()
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn one_ip_dump_keeps_lan_wan_and_address_families_separate() {
+        let dump = "1: lo inet 127.0.0.1/8 scope host lo\n\
+            2: bridge0 inet 192.168.0.1/24 scope global bridge0\n\
+            3: rmnet_data0@rmnet_ipa0 inet 10.38.1.22/30 scope global rmnet_data0\n\
+            4: rmnet_data1 inet6 2408:1::1/64 scope global\n\
+            4: rmnet_data1 inet6 fe80::1/64 scope link\n\
+            5: rmnet_data01 inet 10.99.1.1/24 scope global\n";
+        assert_eq!(
+            addresses_for(dump, "bridge0", true),
+            vec![json!({"address":"192.168.0.1","mask":24})]
+        );
+        assert_eq!(
+            addresses_for(dump, "rmnet_data0", true),
+            vec![json!({"address":"10.38.1.22","mask":30})]
+        );
+        assert_eq!(
+            addresses_for(dump, "rmnet_data1", false),
+            vec![json!({"address":"2408:1::1","mask":64})]
+        );
+        assert!(addresses_for(dump, "rmnet_data0", false).is_empty());
+        assert!(addresses_for(dump, "missing", true).is_empty());
+        assert!(addresses_for("", "bridge0", true).is_empty());
     }
 
     #[test]

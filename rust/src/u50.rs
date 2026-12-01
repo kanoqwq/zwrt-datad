@@ -1305,6 +1305,12 @@ async fn enrich(
         thermal.insert("cpu_celsius".into(), cpu.clone());
     }
     thermal.entry("modems").or_insert_with(|| json!([]));
+    // cfg can retain a historical percentage while the stock Qt UI is
+    // stopped. Use the same calibrated live source as the screen and power
+    // notifications; retain cfg on firmware without a valid calibration node.
+    if let Some(percent) = u50_sys::calibrated_percent() {
+        block(fields, "battery").insert("percent".into(), json!(percent));
+    }
     let extra = u50_sys::battery_extra();
     if !extra.is_empty() {
         let battery = block(fields, "battery");
@@ -1355,6 +1361,13 @@ pub struct Collector {
 impl Collector {
     pub async fn snapshot(&self) -> Result<Snapshot> {
         collect(&self.client, &self.url, self.model, self.interval).await
+    }
+
+    /// Daily counters and registration state for background consumers. No
+    /// GoAhead session, temperature sensors, station dump, IP tools or DIAG
+    /// probe. This is never published as a complete /state snapshot.
+    pub async fn background_snapshot(&self) -> Result<Snapshot> {
+        from_sources(self.model, &cfg_values().await?, None)
     }
 }
 

@@ -966,7 +966,9 @@ mod tests {
                 "/goform/goform_get_cmd_process",
                 axum::routing::get({
                     let ld = ld.clone();
-                    move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                    move |axum::extract::Query(q): axum::extract::Query<
+                        BTreeMap<String, String>,
+                    >| {
                         let ld = ld.clone();
                         async move {
                             match q.get("cmd").map(String::as_str) {
@@ -1036,17 +1038,13 @@ mod tests {
         )
         .unwrap();
         let ok = bridge2
-            .login_with_first_hash_inner(
-                Zeroizing::new("0".repeat(64)),
-                || true,
-                {
-                    let lcd_unlocked = lcd_unlocked.clone();
-                    move || {
-                        lcd_unlocked.store(false, Ordering::SeqCst);
-                        true
-                    }
-                },
-            )
+            .login_with_first_hash_inner(Zeroizing::new("0".repeat(64)), || true, {
+                let lcd_unlocked = lcd_unlocked.clone();
+                move || {
+                    lcd_unlocked.store(false, Ordering::SeqCst);
+                    true
+                }
+            })
             .await
             .unwrap();
         assert_eq!(ok["ok"], true);
