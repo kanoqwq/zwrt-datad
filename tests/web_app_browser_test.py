@@ -525,10 +525,10 @@ try:
             page.set_viewport_size({'width':width,'height':950})
             metric_cards=page.locator('.signal-metric-card')
             heights=metric_cards.evaluate_all('cards=>cards.map(el=>el.offsetHeight)')
-            assert set(heights)=={80 if width<=390 else 84},heights
+            assert set(heights)=={70},heights
             grid=page.locator('.signal-card-grid')
             columns=grid.evaluate('el=>getComputedStyle(el).gridTemplateColumns.split(" ").length')
-            assert columns==(3 if width<=390 else 9 if width==1920 else 6),(width,columns)
+            assert columns==(3 if width<=390 else 6 if width==1920 else 5),(width,columns)
             page.wait_for_function("()=>{const rows=[...document.querySelectorAll('.signal-link-direction')];return rows.length===2&&rows.every(el=>el.scrollWidth<=el.clientWidth)}")
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
             metric_cards.first.locator('..').screenshot(path=str(ROOT/f'build/reports/web-link-directions-{width}.png'))

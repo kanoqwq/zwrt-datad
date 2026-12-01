@@ -1,5 +1,7 @@
 mod activity;
 mod auth;
+mod battery_history;
+mod charge_control;
 mod cloud;
 mod cloud_panel;
 mod cloud_shell;

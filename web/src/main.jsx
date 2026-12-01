@@ -137,6 +137,10 @@ const ForwardPage = lazyExport(
 );
 const NmsPage = lazyExport(() => import("./nms-page.jsx"), "NmsPage");
 const DevuiPage = lazyExport(() => import("./devui-page.jsx"), "DevuiPage");
+const BatteryPage = lazyExport(
+  () => import("./battery-page.jsx"),
+  "BatteryPage",
+);
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem"].map((name) => [
     name.toLowerCase(),
@@ -210,6 +214,7 @@ const pages = [
     ["nms", "NMS 远程管理"],
     ["oem", "官方后台避让"],
     ["devui", "屏幕 UI (DevUI)"],
+    ["battery", "电池监控与曲线"],
   ].map(([id, label]) => ({
     id,
     label,
@@ -230,6 +235,7 @@ function PageContent({ page }) {
     forward: ForwardPage,
     nms: NmsPage,
     devui: DevuiPage,
+    battery: BatteryPage,
     ...settingsPages,
     ...automationPages,
     ...toolsPages,

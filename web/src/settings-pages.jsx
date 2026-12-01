@@ -19,6 +19,7 @@ import {
 import { BarChart } from "@mantine/charts";
 import {
   ArrowRight,
+  BatteryCharging,
   Database,
   FileClock,
   Globe,
@@ -74,6 +75,7 @@ export const SETTINGS_GROUPS = [
     "设备与自动化",
     [
       ["device", "设备信息", Info],
+      ["battery", "电池监控与曲线", BatteryCharging],
       ["forward", "短信转发", MessageSquare],
       ["tasks", "定时任务", FileClock],
       ["activity", "通知与执行记录", History],

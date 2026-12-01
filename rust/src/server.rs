@@ -1,5 +1,7 @@
 use crate::{
     auth::{self, Sessions},
+    battery_history::BatteryHistory,
+    charge_control::{ChargeControl, ChargeMode},
     cloud::{Cloud, RemoteFeatures, Update as CloudUpdate},
     model::{DatadVersion, Snapshot, UbusCall},
     neighbor_manager::Manager as NeighborManager,
@@ -70,6 +72,8 @@ pub(crate) struct Inner {
     recovery: Arc<Mutex<crate::network_recovery::Recovery>>,
     history: Mutex<History>,
     history_tx: watch::Sender<Vec<Usage>>,
+    battery_history: Mutex<BatteryHistory>,
+    charge_control: Mutex<ChargeControl>,
     schedule: Arc<Mutex<Schedule>>,
     tasks: Arc<Mutex<TaskSchedule>>,
     speedtest: Arc<Mutex<SpeedTest>>,
@@ -513,6 +517,15 @@ impl App {
         let mut history = History::load(&data_dir);
         history.record(&initial);
         let (history_tx, _) = watch::channel(history.days());
+        let mut battery_history = BatteryHistory::load(&data_dir);
+        let init_live = crate::battery_history::read_live();
+        if init_live.present {
+            battery_history.tick_with_snapshot(init_live.t, init_live.clone());
+        }
+        let mut charge_control = ChargeControl::load(&data_dir);
+        if init_live.present {
+            let _ = charge_control.reconcile(&init_live, false);
+        }
         let (tx, _) = watch::channel(initial.clone());
         let mut ota =
             Ota::load_with(&data_dir, crate::u50_ctl::ota_profile()).map_err(anyhow::Error::msg)?;
@@ -545,6 +558,8 @@ impl App {
                 recovery,
                 history: Mutex::new(history),
                 history_tx,
+                battery_history: Mutex::new(battery_history),
+                charge_control: Mutex::new(charge_control),
                 schedule: Arc::new(Mutex::new(schedule)),
                 tasks: Arc::new(Mutex::new(tasks)),
                 speedtest: Arc::new(Mutex::new(speedtest)),
@@ -559,6 +574,7 @@ impl App {
         app.spawn_recovery();
         app.spawn_activity_flush();
         app.spawn_sampler();
+        app.spawn_battery_history();
         app.spawn_ota();
         Ok(app)
     }
@@ -592,6 +608,33 @@ impl App {
                 } else {
                     tokio::time::sleep(interval).await;
                     app.refresh_snapshot().await;
+                }
+            }
+        });
+    }
+    fn spawn_battery_history(&self) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(15));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticks.tick().await; // initial sample already recorded in App::new
+            loop {
+                ticks.tick().await;
+                let live = tokio::task::spawn_blocking(crate::battery_history::read_live)
+                    .await
+                    .unwrap_or_default();
+                if live.present {
+                    let _ = app
+                        .inner
+                        .charge_control
+                        .lock()
+                        .await
+                        .reconcile(&live, false);
+                    app.inner
+                        .battery_history
+                        .lock()
+                        .await
+                        .tick_with_snapshot(live.t, live);
                 }
             }
         });
@@ -962,6 +1005,8 @@ impl App {
                 post(recovery_resume).layer(RequestBodyLimitLayer::new(256)),
             )
             .route("/traffic/history", get(traffic_history_get))
+            .route("/battery/history", get(battery_history_get))
+            .route("/battery/charge-control", get(battery_charge_control_get))
             .route(
                 "/lan",
                 get(lan_get)
@@ -1059,9 +1104,11 @@ impl App {
             // Long-lived SSE/DIAG responses may still be draining. Persist
             // history as soon as shutdown starts, before waiting for them.
             shutdown_app.inner.activity.lock().await.flush();
+            shutdown_app.inner.battery_history.lock().await.flush_pending();
         })
         .await;
         self.inner.activity.lock().await.flush();
+        self.inner.battery_history.lock().await.flush_pending();
         self.inner.neighbor.lock().await.shutdown().await;
         result?;
         Ok(())
@@ -1588,6 +1635,13 @@ fn capability_controls() -> Vec<&'static str> {
             .filter(|a| ctl.is_u50pro() || !a.starts_with("devui."))
             .collect();
         controls.extend_from_slice(&["hosts.status", "hosts.save", "hosts.restore"]);
+        if crate::charge_control::is_available() {
+            controls.extend_from_slice(&[
+                "battery.charge_control.get",
+                "battery.charge_control.set",
+                "battery.charge_control.full_once",
+            ]);
+        }
         return controls;
     }
     let mut controls = vec![
@@ -1613,11 +1667,19 @@ fn capability_controls() -> Vec<&'static str> {
         "qos.reload",
     ];
     controls.extend_from_slice(crate::control::ACTIONS);
+    if crate::charge_control::is_available() {
+        controls.extend_from_slice(&[
+            "battery.charge_control.get",
+            "battery.charge_control.set",
+            "battery.charge_control.full_once",
+        ]);
+    }
     controls
 }
 
 async fn capabilities() -> Json<Value> {
     let controls = capability_controls();
+    let charge_control = crate::charge_control::is_available();
     Json(json!({
         "schema_version":1,
         "protocol":1,
@@ -1627,6 +1689,8 @@ async fn capabilities() -> Json<Value> {
         "transport":["http","sse"],
         "control":controls,
         "controls":controls,
+        "battery_history":true,
+        "charge_control":charge_control,
         "rewrite":"rust"
     }))
 }
@@ -2097,6 +2161,80 @@ async fn control(
                     .into_response(),
             };
         }
+    }
+    if action == "battery.charge_control.get" {
+        let live = tokio::task::spawn_blocking(crate::battery_history::read_live)
+            .await
+            .unwrap_or_default();
+        let snap = app.inner.charge_control.lock().await.snapshot(&live);
+        return control_ok(action, snap);
+    }
+    if action == "battery.charge_control.set" {
+        let params = body.get("params").and_then(Value::as_object);
+        let Some(mode) = params
+            .and_then(|p| p.get("mode"))
+            .and_then(Value::as_str)
+            .and_then(ChargeMode::parse)
+        else {
+            return invalid_parameter(action, "mode must be off, limit, or bypass");
+        };
+        let parse_opt_i32 = |key: &str| -> Result<Option<i32>, String> {
+            match params.and_then(|p| p.get(key)) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .map(Some)
+                    .ok_or_else(|| format!("{key} must be an integer")),
+                _ => Err(format!("{key} must be an integer")),
+            }
+        };
+        let stop_pct = match parse_opt_i32("stop_pct") {
+            Ok(v) => v,
+            Err(e) => return invalid_parameter(action, &e),
+        };
+        let start_pct = match parse_opt_i32("start_pct") {
+            Ok(v) => v,
+            Err(e) => return invalid_parameter(action, &e),
+        };
+        let live = tokio::task::spawn_blocking(crate::battery_history::read_live)
+            .await
+            .unwrap_or_default();
+        let res = app
+            .inner
+            .charge_control
+            .lock()
+            .await
+            .update(mode, stop_pct, start_pct, &live);
+        return match res {
+            Ok(snap) => control_ok(action, snap),
+            Err(err) => invalid_parameter(action, &err),
+        };
+    }
+    if action == "battery.charge_control.full_once" {
+        let enabled = match body
+            .get("params")
+            .and_then(|v| v.get("enabled"))
+        {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) if n.as_i64() == Some(1) => true,
+            Some(Value::Number(n)) if n.as_i64() == Some(0) => false,
+            _ => return invalid_parameter(action, "enabled must be boolean"),
+        };
+        let live = tokio::task::spawn_blocking(crate::battery_history::read_live)
+            .await
+            .unwrap_or_default();
+        let res = app
+            .inner
+            .charge_control
+            .lock()
+            .await
+            .set_full_once(enabled, &live);
+        return match res {
+            Ok(snap) => control_ok(action, snap),
+            Err(err) => invalid_parameter(action, &err),
+        };
     }
     if action == "neighbor.status" {
         return (StatusCode::OK,Json(json!({"ok":true,"action":action,"result":app.inner.neighbor.lock().await.status()}))).into_response();
@@ -2742,6 +2880,40 @@ async fn recovery_resume(
         }
         Err(e) => task_app_reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":e})),
     }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct BatteryHistoryQuery {
+    range: Option<String>,
+    points: Option<usize>,
+}
+async fn battery_history_get(
+    State(app): State<App>,
+    Query(q): Query<BatteryHistoryQuery>,
+) -> Response {
+    let range = q.range.as_deref().unwrap_or("full");
+    let points = q.points.unwrap_or(240);
+    let live = tokio::task::spawn_blocking(crate::battery_history::read_live)
+        .await
+        .unwrap_or_default();
+    let history = app.inner.battery_history.lock().await;
+    match history.query(range, points, live) {
+        Ok(body) => task_app_reply(StatusCode::OK, body),
+        Err(code) => task_app_reply(StatusCode::BAD_REQUEST, json!({"error": code})),
+    }
+}
+
+async fn battery_charge_control_get(State(app): State<App>) -> Response {
+    let live = tokio::task::spawn_blocking(crate::battery_history::read_live)
+        .await
+        .unwrap_or_default();
+    let mut ctl = app.inner.charge_control.lock().await;
+    if live.present {
+        let _ = ctl.reconcile(&live, false);
+    }
+    let snap = ctl.snapshot(&live);
+    task_app_reply(StatusCode::OK, snap)
 }
 
 #[derive(Deserialize, Default)]
