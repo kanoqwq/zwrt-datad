@@ -103,9 +103,9 @@ export function ConnectionPanel() {
             items={[
               [
                 "名称",
-                connection.displayName ||
-                  connection.snapshot.device?.market_name ||
-                  connection.snapshot.device?.model_name,
+                connection?.displayName ||
+                  connection?.snapshot?.device?.market_name ||
+                  connection?.snapshot?.device?.model_name,
               ],
               ["管理地址", current],
             ]}

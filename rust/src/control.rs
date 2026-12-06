@@ -24,6 +24,7 @@ pub const ACTIONS: &[&str] = &[
     "device.poweroff",
     "cellular.connect",
     "cellular.disconnect",
+    "cellular.redial",
     "cellular.set",
     "network.set_mode",
     "band.set_lte",
@@ -253,6 +254,21 @@ async fn execute_inner(action: &str, params: &Value) -> Outcome {
             )
             .await
         }
+        "cellular.redial" => {
+            let _ = call(
+                "zwrt_data",
+                "set_wwaniface",
+                json!({"enable":0,"source_module":"WEBUI","cid":1}),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            call(
+                "zwrt_data",
+                "set_wwaniface",
+                json!({"enable":1,"source_module":"WEBUI","cid":1}),
+            )
+            .await
+        }
         "cellular.set" => cellular_set(params).await,
         "network.set_mode" => {
             mapped_call(
@@ -432,9 +448,57 @@ async fn execute_inner(action: &str, params: &Value) -> Outcome {
             .await
         }
         "traffic.set_limit" => {
+            let daily_enabled =
+                match crate::traffic_limit::parse_bool_param(params.get("daily_enabled")) {
+                    Ok(v) => v,
+                    Err(e) => return Outcome::Invalid(e.into()),
+                };
+            let daily_disconnect = match crate::traffic_limit::parse_bool_param(
+                params.get("daily_disconnect_on_limit"),
+            ) {
+                Ok(v) => v,
+                Err(e) => return Outcome::Invalid(e.into()),
+            };
+            let daily_ratio = match integer(params, "daily_ratio", false) {
+                Ok(None) => None,
+                Ok(Some(v @ 1..=100)) => Some(v as u8),
+                _ => return Outcome::Invalid("daily_ratio must be 1 through 100".into()),
+            };
+            let daily_limit_bytes = match params.get("daily_limit_bytes") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(v) if v <= 1_099_511_627_776_000 => Some(v),
+                    _ => return Outcome::Invalid("invalid daily_limit_bytes".into()),
+                },
+                Some(Value::String(s)) if !s.trim().is_empty() => match s.trim().parse::<u64>() {
+                    Ok(v) if v <= 1_099_511_627_776_000 => Some(v),
+                    _ => return Outcome::Invalid("invalid daily_limit_bytes".into()),
+                },
+                _ => return Outcome::Invalid("invalid daily_limit_bytes".into()),
+            };
+            let has_daily = daily_enabled.is_some()
+                || daily_limit_bytes.is_some()
+                || daily_ratio.is_some()
+                || daily_disconnect.is_some();
+            if params.get("enabled").is_none() && has_daily {
+                crate::traffic_limit::apply_update(crate::traffic_limit::PolicyUpdate {
+                    daily_enabled,
+                    daily_limit_bytes,
+                    daily_warn_ratio: daily_ratio,
+                    daily_disconnect_on_limit: daily_disconnect,
+                    ..Default::default()
+                });
+                return Outcome::Ok(json!({"verified": true, "daily_updated": true}));
+            }
             let enabled = match integer(params, "enabled", true) {
                 Ok(Some(value @ (0 | 1))) => value,
                 _ => return Outcome::Invalid("enabled must be 0 or 1".into()),
+            };
+            let disconnect_on_limit = match crate::traffic_limit::parse_bool_param(
+                params.get("disconnect_on_limit"),
+            ) {
+                Ok(v) => v,
+                Err(e) => return Outcome::Invalid(e.into()),
             };
             if enabled == 1
                 && (!valid_traffic_bytes(params, "value", false)
@@ -442,10 +506,12 @@ async fn execute_inner(action: &str, params: &Value) -> Outcome {
             {
                 return Outcome::Invalid("invalid traffic limit".into());
             }
-            if !matches!(integer(params, "ratio", false), Ok(None | Some(0..=100))) {
-                return Outcome::Invalid("ratio must be 0 through 100".into());
-            }
-            traffic(
+            let ratio_opt = match integer(params, "ratio", false) {
+                Ok(None) => None,
+                Ok(Some(v @ 0..=100)) => Some(v as u8),
+                _ => return Outcome::Invalid("ratio must be 0 through 100".into()),
+            };
+            let out = traffic(
                 params,
                 "set_wwandst_monthlimit",
                 &[
@@ -456,7 +522,19 @@ async fn execute_inner(action: &str, params: &Value) -> Outcome {
                 ],
                 json!({}),
             )
-            .await
+            .await;
+            if matches!(out, Outcome::Ok(_)) {
+                crate::traffic_limit::apply_update(crate::traffic_limit::PolicyUpdate {
+                    monthly_touched: true,
+                    disconnect_on_limit,
+                    warn_ratio: ratio_opt,
+                    daily_enabled,
+                    daily_limit_bytes,
+                    daily_warn_ratio: daily_ratio,
+                    daily_disconnect_on_limit: daily_disconnect,
+                });
+            }
+            out
         }
         "traffic.set_clear_day" => {
             let day = match integer(params, "day", true) {

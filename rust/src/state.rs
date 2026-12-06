@@ -1511,10 +1511,9 @@ pub async fn collect(sample_interval_ms: u64) -> Snapshot {
     fields.insert("neighbor".into(),json!({"status":"disabled","enabled":false,"collector_running":false,"cells":[],"reason":"disabled_by_default","frames":0,"malformed":0,"partial":false,"discarded":0,"ambiguous_measurements":0,"capture_bytes":0,"generation":0,"sampled_at":Value::Null,"age_ms":Value::Null,"source":""}));
     let (client_list, wifi_count, lan_count) = connected_clients(&lan_clients, &wifi_clients);
     let blocked = blocked_client_macs(&uci_sets);
-    fields.insert(
-        "clients".into(),
-        json!({"total":wifi_count+lan_count,"wifi":wifi_count,"lan":lan_count,"list":client_list,"blocked":blocked}),
-    );
+    let mut clients_block = json!({"total":wifi_count+lan_count,"wifi":wifi_count,"lan":lan_count,"list":client_list,"blocked":blocked});
+    crate::client_stats::enrich_clients_block(&mut clients_block);
+    fields.insert("clients".into(), clients_block);
     let hide_battery = matches!(template, "MC7523" | "MC8532B");
     if !hide_battery
         && battery_ok

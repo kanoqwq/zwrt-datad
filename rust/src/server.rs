@@ -58,6 +58,7 @@ pub(crate) struct Inner {
     pub(crate) _data_dir: PathBuf,
     identity: crate::identity::Identity,
     efs: crate::efs::Efs,
+    static_leases: Mutex<crate::static_leases::Store>,
     token: Option<String>,
     sessions: Mutex<Sessions>,
     device_session: Mutex<Option<DeviceSession>>,
@@ -489,6 +490,8 @@ impl App {
         crate::cooling::tick().await;
         crate::extra_wifi::tick().await;
         let mut initial = state::collect(interval.as_millis() as u64).await;
+        crate::traffic_limit::init(&data_dir);
+        let _ = crate::traffic_limit::evaluate_and_enrich(&mut initial);
         let mut neighbor = NeighborManager::new(neighbor_enabled);
         neighbor
             .tick(initial.fields.get("net").unwrap_or(&Value::Null))
@@ -546,6 +549,7 @@ impl App {
                 neighbor: Mutex::new(neighbor),
                 identity: crate::identity::Identity::new(&data_dir),
                 efs: crate::efs::Efs::new(&data_dir),
+                static_leases: Mutex::new(crate::static_leases::Store::load(&data_dir)),
                 hosts: Mutex::new(crate::hosts::Manager::new(&data_dir)),
                 _data_dir: data_dir,
                 token,
@@ -573,6 +577,14 @@ impl App {
             .start(app.inner.tx.subscribe(), app.clone());
         app.spawn_recovery();
         app.spawn_activity_flush();
+        {
+            let lan_now = lan_view(&app).await;
+            let subnet = crate::static_leases::LanSubnet::from_lan_view(&lan_now);
+            let mut leases = app.inner.static_leases.lock().await;
+            if !leases.is_empty() {
+                let _ = leases.apply_runtime(subnet);
+            }
+        }
         app.spawn_sampler();
         app.spawn_battery_history();
         app.spawn_ota();
@@ -898,6 +910,26 @@ impl App {
         crate::cooling::tick().await;
         crate::extra_wifi::tick().await;
         let mut next = state::collect(self.inner.interval_ms.load(Ordering::Relaxed)).await;
+        let limit_eval = crate::traffic_limit::evaluate_and_enrich(&mut next);
+        if limit_eval.should_disconnect {
+            let app = self.clone();
+            tokio::spawn(async move {
+                let res = crate::control::execute("cellular.set", &json!({"enabled": 0})).await;
+                let ok = matches!(res, crate::control::Outcome::Ok(_));
+                let reason = if ok {
+                    limit_eval.disconnect_reason
+                } else {
+                    "流量已达限额，尝试自动断开移动数据失败"
+                };
+                app.inner.activity.lock().await.push(
+                    "traffic",
+                    "limit_disconnect",
+                    if ok { "ok" } else { "failed" },
+                    reason,
+                    "",
+                );
+            });
+        }
         next.fields.insert(
             "reboot_schedule".into(),
             self.inner.schedule.lock().await.status(),
@@ -1019,6 +1051,16 @@ impl App {
             .route(
                 "/lan/mtu",
                 post(lan_mtu_put).layer(RequestBodyLimitLayer::new(256)),
+            )
+            .route(
+                "/lan/static-leases",
+                get(lan_static_leases_get)
+                    .post(lan_static_leases_put)
+                    .layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route(
+                "/lan/static-leases/remove",
+                post(lan_static_leases_remove).layer(RequestBodyLimitLayer::new(512)),
             )
             .route(
                 "/tasks",
@@ -2596,8 +2638,12 @@ async fn control(
     }
     match crate::control::execute(action, body.get("params").unwrap_or(&json!({}))).await {
         crate::control::Outcome::Ok(value) => {
-            let refresh = app.clone();
-            tokio::spawn(async move { refresh.refresh_snapshot().await });
+            if action == "traffic.set_limit" {
+                app.refresh_snapshot().await;
+            } else {
+                let refresh = app.clone();
+                tokio::spawn(async move { refresh.refresh_snapshot().await });
+            }
             return control_ok(action, value);
         }
         crate::control::Outcome::Invalid(error) => return invalid_parameter(action, &error),
@@ -2978,6 +3024,13 @@ async fn lan_apply(app: &App, action: &str, params: Value) -> Response {
         crate::control::Outcome::Ok(_) => {
             app.refresh_snapshot().await;
             let current = lan_view(app).await;
+            if action == "lan.set" {
+                let subnet = crate::static_leases::LanSubnet::from_lan_view(&current);
+                let mut leases = app.inner.static_leases.lock().await;
+                if !leases.is_empty() {
+                    let _ = leases.apply_runtime(subnet);
+                }
+            }
             task_app_reply(
                 StatusCode::OK,
                 json!({"verified":crate::lan::matches(&params,&current),"settings":current,"changed":true}),
@@ -3035,6 +3088,102 @@ async fn lan_mtu_put(
         );
     }
     lan_apply(&app, "lan.set_mtu", json!({"mtu":input.mtu.to_string()})).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticLeaseInput {
+    mac: String,
+    ip: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticLeaseRemoveInput {
+    mac: String,
+}
+
+async fn lan_static_leases_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let current = lan_view(&app).await;
+    let leases = app.inner.static_leases.lock().await;
+    task_app_reply(StatusCode::OK, leases.view(&current))
+}
+
+async fn lan_static_leases_put(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<StaticLeaseInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let current = lan_view(&app).await;
+    let Some(subnet) = crate::static_leases::LanSubnet::from_lan_view(&current) else {
+        return task_app_reply(StatusCode::BAD_REQUEST, json!({"error":"lan_unavailable"}));
+    };
+    if !crate::static_leases::dnsmasq_supported() {
+        return task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"static_leases_unsupported"}),
+        );
+    }
+    let mut store = app.inner.static_leases.lock().await;
+    match store.upsert(&input.mac, &input.ip, &input.name, subnet) {
+        Ok((reload, entry)) => {
+            let mut reply = store.view(&current);
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("reload".into(), json!(reload));
+                obj.insert("saved".into(), json!(entry));
+            }
+            task_app_reply(StatusCode::OK, reply)
+        }
+        Err(code) => {
+            let status = if matches!(code, "static_lease_save_failed" | "dnsmasq_apply_failed") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            task_app_reply(status, json!({"error": code}))
+        }
+    }
+}
+
+async fn lan_static_leases_remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<StaticLeaseRemoveInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let current = lan_view(&app).await;
+    let subnet = crate::static_leases::LanSubnet::from_lan_view(&current);
+    let mut store = app.inner.static_leases.lock().await;
+    match store.remove(&input.mac, subnet) {
+        Ok((reload, removed)) => {
+            let mut reply = store.view(&current);
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("reload".into(), json!(reload));
+                obj.insert("removed".into(), json!(removed));
+            }
+            task_app_reply(StatusCode::OK, reply)
+        }
+        Err(code) => {
+            let status = if matches!(code, "static_lease_save_failed" | "dnsmasq_apply_failed") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            task_app_reply(status, json!({"error": code}))
+        }
+    }
 }
 
 async fn tasks_get(State(app): State<App>, headers: HeaderMap) -> Response {

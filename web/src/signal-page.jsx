@@ -137,7 +137,7 @@ export function SignalPage() {
       rateAt: performance.now(),
       rateCount: 0,
       cards: createCards(signalCache?.captureSeed()),
-      state: connection.snapshot,
+      state: connection?.snapshot ?? {},
       status: "尚未抓取",
       running: false,
       replay: false,

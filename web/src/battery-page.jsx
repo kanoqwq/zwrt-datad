@@ -71,8 +71,24 @@ function stateLabel(code) {
 }
 
 function BatteryChart({ data }) {
+  const boxRef = useRef(null);
   const svgRef = useRef(null);
+  const [chartW, setChartW] = useState(900);
   const [selected, setSelected] = useState(null);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const sync = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w >= 280) setChartW(w);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const pct = data?.pct ?? [];
   const mw = data?.mw ?? [];
@@ -84,7 +100,7 @@ function BatteryChart({ data }) {
   const step = Math.max(1, data?.step ?? 60);
   const span = Math.max(1, t1 - t0);
 
-  const W = 900;
+  const W = chartW;
   const TOP = 24;
   const BASE = 182;
   const PBASE = 234;
@@ -160,16 +176,25 @@ function BatteryChart({ data }) {
       powPaths: powSeg.lines,
       stateBands: bands,
     };
-  }, [pct, mw, st, n, step, span, maxPower]);
+  }, [pct, mw, st, n, step, span, maxPower, W]);
 
   const activeIdx =
     selected != null && selected >= 0 && selected < n ? selected : null;
 
-  const updatePointer = (clientX) => {
+  const updatePointer = (clientX, clientY = 0) => {
     if (!n || !svgRef.current) return;
-    const rect = svgRef.current.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const svg = svgRef.current;
+    const ctm = svg.getScreenCTM?.();
+    let svgX;
+    if (ctm) {
+      const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
+      svgX = pt.x;
+    } else {
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      svgX = ((clientX - rect.left) / rect.width) * W;
+    }
+    const ratio = Math.max(0, Math.min(1, svgX / W));
     const idx = Math.round((ratio * span) / step);
     setSelected(Math.max(0, Math.min(n - 1, idx)));
   };
@@ -200,22 +225,23 @@ function BatteryChart({ data }) {
       <Text size="xs" c="dimmed" style={{ minHeight: 20 }}>
         {tipText}
       </Text>
-      <Box style={{ width: "100%", overflowX: "hidden" }}>
+      <Box ref={boxRef} style={{ width: "100%", overflowX: "hidden" }}>
         <svg
           ref={svgRef}
           viewBox={`0 0 ${W} ${H}`}
           style={{
             display: "block",
             width: "100%",
-            height: 280,
+            height: H,
             touchAction: "pan-y",
             outline: "none",
+            cursor: n ? "crosshair" : "default",
           }}
           tabIndex={0}
           role="img"
           aria-label="电池历史曲线"
-          onPointerMove={(e) => updatePointer(e.clientX)}
-          onPointerDown={(e) => updatePointer(e.clientX)}
+          onPointerMove={(e) => updatePointer(e.clientX, e.clientY)}
+          onPointerDown={(e) => updatePointer(e.clientX, e.clientY)}
           onPointerLeave={() => setSelected(null)}
           onKeyDown={(e) => {
             if (!n) return;
@@ -329,15 +355,37 @@ function BatteryChart({ data }) {
           })}
 
           {activeIdx != null && (
-            <line
-              x1={xOf(activeIdx)}
-              x2={xOf(activeIdx)}
-              y1={TOP}
-              y2={PBASE}
-              stroke="var(--mantine-color-dimmed)"
-              strokeDasharray="3 3"
-              strokeWidth={1.2}
-            />
+            <g pointerEvents="none">
+              <line
+                x1={xOf(activeIdx)}
+                x2={xOf(activeIdx)}
+                y1={TOP}
+                y2={PBASE}
+                stroke="var(--mantine-color-dimmed)"
+                strokeDasharray="3 3"
+                strokeWidth={1.2}
+              />
+              {Number.isFinite(pct[activeIdx]) && (
+                <circle
+                  cx={xOf(activeIdx)}
+                  cy={yPct(pct[activeIdx])}
+                  r={4.2}
+                  fill="#22a474"
+                  stroke="var(--paper)"
+                  strokeWidth={2}
+                />
+              )}
+              {Number.isFinite(mw[activeIdx]) && (
+                <circle
+                  cx={xOf(activeIdx)}
+                  cy={yPow(mw[activeIdx])}
+                  r={3.2}
+                  fill="#e09f24"
+                  stroke="var(--paper)"
+                  strokeWidth={1.6}
+                />
+              )}
+            </g>
           )}
         </svg>
       </Box>

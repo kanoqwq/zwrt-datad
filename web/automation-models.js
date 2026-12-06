@@ -106,6 +106,11 @@ export const RECOVERY_STATUS = {
 export const REASONS = {
   smtp_auth_failed: "邮箱认证失败，请检查账号和授权码",
   smtp_auth_temporary: "邮件服务暂时拒绝认证",
+  dingtalk_keyword_mismatch: "钉钉关键词不匹配，请改用加签或检查关键词设置",
+  dingtalk_sign_failed: "钉钉加签验证失败，请检查加签密钥",
+  wecom_invalid_key: "企业微信机器人地址或 Key 无效",
+  invalid_template: "Webhook 自定义请求体模板格式无效",
+  invalid_forward_config: "转发配置无效，请检查地址与模板格式",
   source_unavailable: "未能读取设备短信",
   clock_unavailable: "设备时间异常",
   device_clock_unavailable: "设备时间异常",

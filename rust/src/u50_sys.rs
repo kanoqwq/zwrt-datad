@@ -468,6 +468,14 @@ fn parse_arp(text: &str, dev: &str) -> Vec<(String, String)> {
 /// answered ARP while the USB link has carrier. DHCP leases only supply names
 /// and addresses; they never decide who is online.
 pub async fn clients() -> Option<Value> {
+    let own: Vec<String> = ["wlan0", "bridge0"]
+        .iter()
+        .filter_map(|dev| read(&format!("/sys/class/net/{dev}/address")))
+        .map(|mac| mac.to_ascii_lowercase())
+        .collect();
+    // Never query `/var/run/hostapd/*` from this background 1s sampler: on
+    // QCA6490 (`wlan.ko`), hostapd `STA-FIRST`/`STA-NEXT` triggers a ~120 ms
+    // kernel busy-wait per station at nice -20.
     let iw = tool("ZWRT_DATAD_U50_IW_BIN", "/usr/sbin/iw");
     let raw = command::run(
         &iw,
@@ -476,11 +484,6 @@ pub async fn clients() -> Option<Value> {
     )
     .await
     .ok()?;
-    let own: Vec<String> = ["wlan0", "bridge0"]
-        .iter()
-        .filter_map(|dev| read(&format!("/sys/class/net/{dev}/address")))
-        .map(|mac| mac.to_ascii_lowercase())
-        .collect();
     let wifi: Vec<String> = parse_stations(&String::from_utf8_lossy(&raw))
         .into_iter()
         .filter(|mac| !own.contains(mac))
@@ -515,12 +518,14 @@ pub async fn clients() -> Option<Value> {
             break;
         }
     }
-    Some(json!({
+    let mut out = json!({
         "total": wifi.len() + lan.len(),
         "wifi": wifi.len(),
         "lan": lan.len(),
         "list": list
-    }))
+    });
+    crate::client_stats::enrich_clients_block_cached(&mut out);
+    Some(out)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  ActionIcon,
   Alert,
   Badge,
   Box,
@@ -15,14 +16,24 @@ import {
   Table,
   Text,
   TextInput,
+  Tooltip,
 } from "@mantine/core";
 import { BarChart } from "@mantine/charts";
+import { useMediaQuery } from "@mantine/hooks";
+import { Reorder, useDragControls } from "motion/react";
 import {
+  Activity,
   ArrowRight,
   BatteryCharging,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Database,
   FileClock,
+  FolderOpen,
   Globe,
+  GripVertical,
   HardDrive,
   History,
   Info,
@@ -30,12 +41,16 @@ import {
   MessageSquare,
   Monitor,
   Network,
+  Pin,
   Radio,
   RefreshCw,
+  RotateCcw,
   Settings,
   Shield,
   Terminal,
+  Users,
   Wifi,
+  X,
   ChartNoAxesCombined,
 } from "lucide-react";
 import { display, formatBytes } from "../core.js";
@@ -58,12 +73,17 @@ import { LoadState, RefreshButton } from "./forms.jsx";
 import { InfoGrid, Panel, useServices } from "./ui.jsx";
 import { ConnectionPanel } from "./connection-panel.jsx";
 import { ModePanel } from "./network-pages.jsx";
+import {
+  StaticLeasesPanel,
+  staticLeaseErrorText,
+} from "./static-leases-ui.jsx";
 
 export const SETTINGS_GROUPS = [
   [
     "网络与连接",
     [
       ["wifi", "热点设置", Wifi],
+      ["clients", "已连设备", Users],
       ["cellular", "蜂窝网络", Radio],
       ["apn", "APN 管理", Network],
       ["lan", "LAN / DHCP / MTU", Cable],
@@ -87,39 +107,275 @@ export const SETTINGS_GROUPS = [
     [
       ["shell", "Root Shell", Terminal],
       ["ota", "datad 更新", HardDrive],
-      ["efs", "EFS 管理器", Database],
+      ["efs", "EFS 管理器", FolderOpen],
       ["nv", "NV 工具", Database],
       ["nms", "NMS 远程管理", Globe],
       ["oem", "官方后台避让", Shield],
       ["devui", "屏幕 UI (DevUI)", Monitor],
-      ["signal", "信令分析", Radio],
+      ["signal", "信令分析", Activity],
     ],
   ],
 ];
+const SETTINGS_ITEM_BY_ID = Object.fromEntries(
+  SETTINGS_GROUPS.flatMap(([, items]) =>
+    items.map(([id, label, Icon]) => [id, { id, label, Icon }]),
+  ),
+);
+
+function PinnedNavRow({
+  item,
+  index,
+  total,
+  horizontal,
+  constraintsRef,
+  onNavigate,
+  onMove,
+  onRemove,
+}) {
+  const controls = useDragControls();
+  const { id, label, Icon } = item;
+  const PrevIcon = horizontal ? ChevronLeft : ChevronUp;
+  const NextIcon = horizontal ? ChevronRight : ChevronDown;
+  const prevTip = horizontal ? "左移" : "上移";
+  const nextTip = horizontal ? "右移" : "下移";
+  return (
+    <Reorder.Item
+      value={id}
+      dragListener={false}
+      dragControls={controls}
+      dragConstraints={constraintsRef}
+      dragElastic={0.08}
+      whileDrag={{
+        zIndex: 10,
+        boxShadow: "0 10px 26px rgba(0, 0, 0, 0.32)",
+      }}
+      transition={{ duration: 0.16 }}
+      className={"pin-row" + (horizontal ? " pin-row-x" : "")}
+    >
+      <div
+        className="pin-row-handle"
+        role="button"
+        tabIndex={0}
+        aria-label={`按住拖动排序：${label}`}
+        title={horizontal ? "按住左右拖动排序" : "按住上下拖动排序"}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          controls.start(e);
+        }}
+      >
+        <GripVertical size={15} />
+      </div>
+      <span className="pin-row-index">{index + 1}</span>
+      <button
+        type="button"
+        className="pin-row-main"
+        onClick={() => onNavigate(id)}
+      >
+        <Icon size={15} />
+        <Text size="xs" fw={500} truncate>
+          {label}
+        </Text>
+      </button>
+      <Group gap={2} wrap="nowrap" className="pin-row-actions">
+        <Tooltip label={prevTip} openDelay={300}>
+          <ActionIcon
+            size="sm"
+            variant="subtle"
+            color="gray"
+            disabled={index === 0}
+            aria-label={`${prevTip} ${label}`}
+            onClick={() => onMove(id, -1)}
+          >
+            <PrevIcon size={14} />
+          </ActionIcon>
+        </Tooltip>
+        <Tooltip label={nextTip} openDelay={300}>
+          <ActionIcon
+            size="sm"
+            variant="subtle"
+            color="gray"
+            disabled={index === total - 1}
+            aria-label={`${nextTip} ${label}`}
+            onClick={() => onMove(id, 1)}
+          >
+            <NextIcon size={14} />
+          </ActionIcon>
+        </Tooltip>
+        <Tooltip label="移除" openDelay={300}>
+          <ActionIcon
+            size="sm"
+            variant="subtle"
+            color="gray"
+            aria-label={`移除 ${label}`}
+            onClick={(e) => onRemove(e, id, label)}
+          >
+            <X size={14} />
+          </ActionIcon>
+        </Tooltip>
+      </Group>
+    </Reorder.Item>
+  );
+}
+
 export function SettingsPage() {
-  const { navigate, connection } = useServices();
+  const {
+    navigate,
+    connection,
+    notify,
+    pinnedNav = [],
+    maxPinnedNav = 5,
+    togglePinnedNav,
+    movePinnedNav,
+    reorderPinnedNav,
+    resetPinnedNav,
+  } = useServices();
+  const isWide = useMediaQuery("(min-width: 62em)");
+  const pinListRef = useRef(null);
   const hasDevui = (connection?.capabilities?.controls ?? []).includes(
     "devui.status",
   );
+
+  const visiblePinned = pinnedNav
+    .filter((id) => id !== "devui" || hasDevui)
+    .map((id) => SETTINGS_ITEM_BY_ID[id])
+    .filter(Boolean);
+  const visibleIds = visiblePinned.map((x) => x.id);
+  const full = pinnedNav.length >= maxPinnedNav;
+
+  function handleTogglePin(e, id, label) {
+    e.stopPropagation();
+    if (!togglePinnedNav) return;
+    const res = togglePinnedNav(id);
+    if (res.reason === "added") {
+      notify?.(`已将「${label}」固定到左侧菜单`);
+    } else if (res.reason === "removed") {
+      notify?.(`已从左侧菜单移除「${label}」`);
+    } else if (res.reason === "limit") {
+      notify?.(`左侧菜单最多固定 ${maxPinnedNav} 项，请先移除一项`, true);
+    }
+  }
+
+  function handleMoveById(id, delta) {
+    if (!movePinnedNav) return;
+    const from = pinnedNav.indexOf(id);
+    if (from < 0) return;
+    const visPos = visiblePinned.findIndex((x) => x.id === id);
+    const targetItem = visiblePinned[visPos + delta];
+    if (!targetItem) return;
+    const to = pinnedNav.indexOf(targetItem.id);
+    if (to >= 0) movePinnedNav(from, to);
+  }
+
   return (
     <Stack>
       <ConnectionPanel />
+      <Panel
+        title="左侧菜单快捷项"
+        icon={Pin}
+        className="pin-shortcuts-panel"
+        right={
+          <Group gap={6} wrap="nowrap">
+            <Badge
+              variant="light"
+              color={full ? "blue" : "gray"}
+              size="sm"
+            >
+              {visiblePinned.length} / {maxPinnedNav}
+            </Badge>
+            <Button
+              size="compact-xs"
+              variant="subtle"
+              color="gray"
+              leftSection={<RotateCcw size={12} />}
+              onClick={() => {
+                resetPinnedNav?.();
+                notify?.("已恢复默认左侧快捷菜单");
+              }}
+            >
+              恢复默认
+            </Button>
+          </Group>
+        }
+      >
+        <Text size="xs" c="dimmed" mb="sm">
+          可从下方任意设置项中挑选最多 {maxPinnedNav}{" "}
+          个固定到左侧菜单，按住手柄可{isWide ? "左右" : "上下"}
+          拖拽排序（支持触屏与鼠标），也可用箭头调整；「设置」始终在菜单最底部。
+        </Text>
+        {visiblePinned.length === 0 ? (
+          <Text size="xs" c="dimmed" py={6}>
+            暂未固定快捷项，点击下方任意功能右侧的图钉按钮即可加入左侧菜单。
+          </Text>
+        ) : (
+          <Reorder.Group
+            ref={pinListRef}
+            key={isWide ? "x" : "y"}
+            axis={isWide ? "x" : "y"}
+            values={visibleIds}
+            onReorder={(nextIds) => reorderPinnedNav?.(nextIds)}
+            className={"pin-list" + (isWide ? " pin-list-x" : "")}
+          >
+            {visiblePinned.map((item, idx) => (
+              <PinnedNavRow
+                key={item.id}
+                item={item}
+                index={idx}
+                total={visiblePinned.length}
+                horizontal={Boolean(isWide)}
+                constraintsRef={pinListRef}
+                onNavigate={navigate}
+                onMove={handleMoveById}
+                onRemove={handleTogglePin}
+              />
+            ))}
+          </Reorder.Group>
+        )}
+      </Panel>
       <SimpleGrid cols={{ base: 1, lg: 3 }}>
         {SETTINGS_GROUPS.map(([title, items]) => (
           <Panel key={title} title={title} icon={Settings}>
             <Stack gap={3}>
               {items
                 .filter(([id]) => id !== "devui" || hasDevui)
-                .map(([id, label, Icon]) => (
-                  <NavLink
-                    key={id}
-                    label={label}
-                    leftSection={<Icon size={17} />}
-                    rightSection={<ArrowRight size={14} />}
-                    onClick={() => navigate(id)}
-                    className="settings-entry"
-                  />
-                ))}
+                .map(([id, label, Icon]) => {
+                  const pinned = pinnedNav.includes(id);
+                  const pinTip = pinned
+                    ? "从左侧菜单移除"
+                    : full
+                      ? `已达 ${maxPinnedNav} 个上限`
+                      : "固定到左侧菜单";
+                  return (
+                    <Group
+                      key={id}
+                      gap={6}
+                      wrap="nowrap"
+                      className="settings-entry-row"
+                    >
+                      <NavLink
+                        label={label}
+                        leftSection={<Icon size={17} />}
+                        rightSection={<ArrowRight size={14} />}
+                        onClick={() => navigate(id)}
+                        className="settings-entry"
+                        style={{ flex: 1, minWidth: 0 }}
+                      />
+                      <Tooltip label={pinTip} openDelay={250}>
+                        <ActionIcon
+                          size="md"
+                          variant={pinned ? "light" : "subtle"}
+                          color={pinned ? "blue" : "gray"}
+                          className={
+                            "settings-pin-btn" + (pinned ? " pinned" : "")
+                          }
+                          aria-label={`${pinTip}：${label}`}
+                          onClick={(e) => handleTogglePin(e, id, label)}
+                        >
+                          <Pin size={15} />
+                        </ActionIcon>
+                      </Tooltip>
+                    </Group>
+                  );
+                })}
             </Stack>
           </Panel>
         ))}
@@ -176,8 +432,15 @@ export function LanPage() {
     { ask } = useServices(),
     op = useOperation(),
     resource = useResource(() => api.request("/lan")),
+    leasesResource = useResource(() =>
+      api.request("/lan/static-leases").catch(() => null),
+    ),
+    [leasesData, setLeasesData] = useState(null),
     [form, setForm] = useState(null),
     [initial, setInitial] = useState(null);
+  useEffect(() => {
+    if (leasesResource.data) setLeasesData(leasesResource.data);
+  }, [leasesResource.data]);
   useEffect(() => {
     if (resource.data) {
       const f = lanForm(resource.data);
@@ -188,6 +451,49 @@ export function LanPage() {
   const dirty = !!form && changed(form, initial);
   useDirtyGuard(dirty);
   const setting = resource.data;
+  async function saveStaticLease(payload) {
+    let saved = null;
+    await op.run(
+      async () => {
+        const res = await api.request("/lan/static-leases", {
+          method: "POST",
+          body: payload,
+        });
+        if (res?.error) throw new Error(staticLeaseErrorText(res.error));
+        saved = res;
+        setLeasesData(res);
+        return res;
+      },
+      {
+        write: true,
+        message: () => `已绑定 ${payload.mac.toLowerCase()} → ${payload.ip}（重连后生效）`,
+      },
+    );
+    if (!saved) throw new Error("保存失败");
+  }
+  async function removeStaticLease(mac) {
+    const ok = await ask({
+      title: "解除固定 IP 绑定？",
+      body: (
+        <Text size="sm">
+          解除 {mac} 的静态地址分配后，该设备下次重新连接将恢复动态 DHCP 分配。
+        </Text>
+      ),
+    });
+    if (!ok) return;
+    await op.run(
+      async () => {
+        const res = await api.request("/lan/static-leases/remove", {
+          method: "POST",
+          body: { mac },
+        });
+        if (res?.error) throw new Error(staticLeaseErrorText(res.error));
+        setLeasesData(res);
+        return res;
+      },
+      { write: true, message: () => "已解除固定 IP 绑定" },
+    );
+  }
   async function save(mtuOnly) {
     let payload;
     try {
@@ -239,6 +545,7 @@ export function LanPage() {
         setForm((old) =>
           mtuOnly ? { ...old, mtu: next.mtu } : { ...next, mtu: old.mtu },
         );
+        if (!mtuOnly) void leasesResource.refresh();
         return result;
       },
       {
@@ -327,6 +634,12 @@ export function LanPage() {
                 </Button>
               </Group>
             </Panel>
+            <StaticLeasesPanel
+              data={leasesData ?? leasesResource.data}
+              busy={op.busy}
+              onSave={saveStaticLease}
+              onRemove={removeStaticLease}
+            />
           </>
         ) : (
           <Alert color="orange">设备尚未提供 LAN 配置</Alert>
@@ -473,124 +786,524 @@ export function UsagePage() {
 }
 export function TrafficPage() {
   const api = usePageApi(),
-    { ask, navigate } = useServices(),
+    { ask, navigate, observeSnapshot } = useServices(),
     op = useOperation(),
     resource = useResource(() => api.request("/state")),
     [enabled, setEnabled] = useState(false),
     [gb, setGb] = useState(""),
+    [ratio, setRatio] = useState(80),
+    [disconnectOnLimit, setDisconnectOnLimit] = useState(false),
+    [dailyEnabled, setDailyEnabled] = useState(false),
+    [dailyGb, setDailyGb] = useState(""),
+    [dailyRatio, setDailyRatio] = useState(80),
+    [dailyDisconnect, setDailyDisconnect] = useState(false),
     [initial, setInitial] = useState("");
   useEffect(() => {
     if (resource.data) {
-      const limit = resource.data.traffic?.limit;
-      setEnabled(Number(limit?.enable) === 1);
-      const amount = limitBytes(limit?.value);
-      const v = amount ? String(amount / 1073741824) : "";
+      observeSnapshot?.(resource.data);
+      const limit = resource.data.traffic?.limit ?? {};
+      const en = Number(limit.enable) === 1;
+      const amount = Number(limit.limit_bytes) || limitBytes(limit.value);
+      const v = amount ? String(Number((amount / 1073741824).toFixed(2))) : "";
+      const r =
+        Number.isFinite(Number(limit.ratio)) && Number(limit.ratio) > 0
+          ? Number(limit.ratio)
+          : 80;
+      const disc = Boolean(limit.disconnect_on_limit);
+
+      const d = limit.daily ?? {};
+      const den = Boolean(d.enable);
+      const damt = Number(d.limit_bytes) || 0;
+      const dv = damt ? String(Number((damt / 1073741824).toFixed(2))) : "";
+      const dr =
+        Number.isFinite(Number(d.ratio)) && Number(d.ratio) > 0
+          ? Number(d.ratio)
+          : 80;
+      const ddisc = Boolean(d.disconnect_on_limit);
+
+      setEnabled(en);
       setGb(v);
-      setInitial(JSON.stringify([Number(limit?.enable) === 1, v]));
+      setRatio(r);
+      setDisconnectOnLimit(disc);
+      setDailyEnabled(den);
+      setDailyGb(dv);
+      setDailyRatio(dr);
+      setDailyDisconnect(ddisc);
+      setInitial(JSON.stringify([en, v, r, disc, den, dv, dr, ddisc]));
     }
-  }, [resource.data]);
-  const dirty = JSON.stringify([enabled, gb]) !== initial;
+  }, [resource.data, observeSnapshot]);
+  const dirty =
+    JSON.stringify([
+      enabled,
+      gb,
+      ratio,
+      disconnectOnLimit,
+      dailyEnabled,
+      dailyGb,
+      dailyRatio,
+      dailyDisconnect,
+    ]) !== initial;
   useDirtyGuard(!!initial && dirty);
   const t = resource.data?.traffic,
-    used = t
+    lim = t?.limit ?? {},
+    dlim = lim.daily ?? {},
+    monthUsed = t
       ? Number(t.month_rx_bytes ?? 0) + Number(t.month_tx_bytes ?? 0)
       : null,
-    max = limitBytes(t?.limit?.value);
-  async function save() {
-    await op.run(
-      async () => {
-        const value = Number(gb);
-        if (
-          enabled &&
-          (!Number.isFinite(value) ||
-            value <= 0 ||
-            !Number.isSafeInteger(Math.round(value * 1024)))
-        )
-          throw new Error("请输入有效流量限额");
-        if (
-          !(await ask({
-            title: "保存流量限额？",
-            body: (
-              <Text size="sm">
-                {enabled ? `限额 ${gb} GB` : "关闭流量限额"}
-                ，达到限额后设备可能断开网络。
-              </Text>
-            ),
-          }))
-        )
-          return null;
-        await api.control(
-          "traffic.set_limit",
-          enabled
-            ? { enabled: 1, type: 1, value: String(Math.round(value * 1024)) }
-            : { enabled: 0 },
-        );
-        const next = await api.request("/state");
-        resource.setData(next);
-        return (
-          Number(next.traffic?.limit?.enable) === (enabled ? 1 : 0) &&
-          (!enabled ||
-            limitBytes(next.traffic?.limit?.value) ===
-              Math.round(value * 1024) * 1048576)
-        );
-      },
-      {
-        write: true,
-        message: (ok) =>
-          ok === null
-            ? ""
-            : ok
-              ? "已保存并回读确认"
-              : "修改已提交，回读尚未一致，请刷新确认",
-      },
+    dayUsed = t
+      ? Number(t.today_rx_bytes ?? 0) + Number(t.today_tx_bytes ?? 0)
+      : null,
+    monthMax = Number(lim.limit_bytes) || limitBytes(lim.value),
+    monthActive = Number(lim.enable) === 1 && monthMax > 0,
+    monthPct = monthActive && monthUsed !== null ? (100 * monthUsed) / monthMax : 0,
+    monthAlert =
+      lim.month_alert_level ??
+      (!monthActive || monthUsed === null
+        ? "none"
+        : monthUsed >= monthMax
+          ? "exceeded"
+          : monthPct >= (Number(lim.ratio) || 80)
+            ? "warn"
+            : "none"),
+    dayMax = Number(dlim.limit_bytes) || 0,
+    dayActive = Boolean(dlim.enable) && dayMax > 0,
+    dayPct = dayActive && dayUsed !== null ? (100 * dayUsed) / dayMax : 0,
+    dayAlert =
+      dlim.alert_level ??
+      (!dayActive || dayUsed === null
+        ? "none"
+        : dayUsed >= dayMax
+          ? "exceeded"
+          : dayPct >= (Number(dlim.ratio) || 80)
+            ? "warn"
+            : "none"),
+    overallAlert =
+      dayAlert === "exceeded" || monthAlert === "exceeded"
+        ? "exceeded"
+        : dayAlert === "warn" || monthAlert === "warn"
+          ? "warn"
+          : "none",
+    anyAutoDisconnected = Boolean(
+      lim.auto_disconnected || dlim.auto_disconnected,
     );
+  async function save() {
+    await op
+      .run(
+        async () => {
+          const mVal = Number(gb);
+          const mWarn = Math.round(Number(ratio));
+          const dVal = Number(dailyGb);
+          const dWarn = Math.round(Number(dailyRatio));
+          if (
+            enabled &&
+            (!Number.isFinite(mVal) ||
+              mVal <= 0 ||
+              !Number.isSafeInteger(Math.round(mVal * 1024)))
+          )
+            throw new Error("请输入有效的月流量限额");
+          if (enabled && (!Number.isFinite(mWarn) || mWarn < 1 || mWarn > 100))
+            throw new Error("月限额预警比例需在 1–100% 之间");
+          if (
+            dailyEnabled &&
+            (!Number.isFinite(dVal) ||
+              dVal <= 0 ||
+              !Number.isSafeInteger(Math.round(dVal * 1024)))
+          )
+            throw new Error("请输入有效的日流量限额");
+          if (
+            dailyEnabled &&
+            (!Number.isFinite(dWarn) || dWarn < 1 || dWarn > 100)
+          )
+            throw new Error("日限额预警比例需在 1–100% 之间");
+
+          const summaryParts = [];
+          summaryParts.push(
+            dailyEnabled
+              ? `日限额 ${dailyGb} GB（预警 ${dWarn}%，${dailyDisconnect ? "达量自动断网" : "仅提醒"}）`
+              : "日限额：不限量",
+          );
+          summaryParts.push(
+            enabled
+              ? `月限额 ${gb} GB（预警 ${mWarn}%，${disconnectOnLimit ? "达量自动断网" : "仅提醒"}）`
+              : "月限额：不限量",
+          );
+          if (
+            !(await ask({
+              title: "保存流量限额设置？",
+              body: (
+                <Stack gap={4}>
+                  {summaryParts.map((line) => (
+                    <Text key={line} size="sm">
+                      {line}
+                    </Text>
+                  ))}
+                </Stack>
+              ),
+            }))
+          )
+            return null;
+
+          const payload = {
+            ...(enabled
+              ? {
+                  enabled: 1,
+                  type: 1,
+                  value: String(Math.round(mVal * 1024)),
+                  ratio: mWarn,
+                  disconnect_on_limit: disconnectOnLimit,
+                }
+              : { enabled: 0, disconnect_on_limit: false }),
+            daily_enabled: dailyEnabled,
+            daily_limit_bytes: dailyEnabled
+              ? Math.round(dVal * 1024) * 1048576
+              : Number(dlim.limit_bytes) || 0,
+            daily_ratio: dWarn,
+            daily_disconnect_on_limit: dailyEnabled ? dailyDisconnect : false,
+          };
+          await api.control("traffic.set_limit", payload);
+          const next = await api.request("/state");
+          resource.setData(next);
+          observeSnapshot?.(next);
+          const nextLim = next.traffic?.limit ?? {};
+          const nextDaily = nextLim.daily ?? {};
+          const nextMonthExceeded =
+            enabled &&
+            (nextLim.month_alert_level === "exceeded" ||
+              (nextLim.month_alert_level == null &&
+                nextLim.alert_level === "exceeded"));
+          const nextDayExceeded =
+            dailyEnabled && nextDaily.alert_level === "exceeded";
+          const willAutoDisconnect =
+            (nextMonthExceeded && disconnectOnLimit) ||
+            (nextDayExceeded && dailyDisconnect);
+          if (willAutoDisconnect) {
+            setTimeout(() => {
+              void api
+                .request("/state")
+                .then((later) => {
+                  resource.setData(later);
+                  observeSnapshot?.(later);
+                })
+                .catch(() => {});
+            }, 2200);
+          }
+          const wanStatus = String(next.net?.wan_status ?? "").toLowerCase();
+          const wanConnected =
+            wanStatus === "1" ||
+            (wanStatus.includes("connected") &&
+              !wanStatus.includes("disconnect"));
+          return {
+            verified:
+              Number(nextLim.enable) === (enabled ? 1 : 0) &&
+              Boolean(nextDaily.enable) === dailyEnabled,
+            offerReconnect: !willAutoDisconnect && !wanConnected,
+          };
+        },
+        {
+          write: true,
+          message: (res) =>
+            res === null
+              ? ""
+              : res.verified
+                ? "已保存并回读确认"
+                : "修改已提交，回读尚未一致，请刷新确认",
+        },
+      )
+      .then(async (res) => {
+        if (!res?.offerReconnect) return;
+        const reconnectNow = await ask({
+          title: "是否打开蜂窝网络？",
+          body: (
+            <Text size="sm">
+              已保存流量限额设置。当前配置未触发达量断网，且检测到移动数据处于断开状态，是否立即打开蜂窝网络？
+            </Text>
+          ),
+          confirm: "打开蜂窝网络",
+          cancel: "暂不打开",
+        });
+        if (!reconnectNow) return;
+        await op.run(
+          async () => {
+            await api.control("cellular.set", { enabled: 1 });
+            const later = await api.request("/state");
+            resource.setData(later);
+            observeSnapshot?.(later);
+            return true;
+          },
+          { write: true, message: () => "已重新打开蜂窝网络" },
+        );
+      });
   }
   return (
     <Stack>
       <LoadState resource={resource}>
+        {overallAlert === "exceeded" && (
+          <Alert
+            color="red"
+            variant="filled"
+            radius="lg"
+            title={
+              anyAutoDisconnected
+                ? "流量已超限，已自动断开移动数据"
+                : "流量已超出设定限额"
+            }
+          >
+            <Group justify="space-between" align="center" gap="sm" wrap="wrap">
+              <Stack gap={2}>
+                {dayAlert === "exceeded" && (
+                  <Text size="sm" c="white">
+                    今日已用 {formatBytes(dayUsed)} / 日限额{" "}
+                    {formatBytes(dayMax)}（{dayPct.toFixed(1)}%）。
+                    {dlim.auto_disconnected
+                      ? "已自动断开移动数据。"
+                      : dlim.disconnect_on_limit
+                        ? "已开启达量自动断网，正在断开移动数据。"
+                        : "当前为仅提示模式，未自动断网。"}
+                  </Text>
+                )}
+                {monthAlert === "exceeded" && (
+                  <Text size="sm" c="white">
+                    本月已用 {formatBytes(monthUsed)} / 月限额{" "}
+                    {formatBytes(monthMax)}（{monthPct.toFixed(1)}%）。
+                    {lim.auto_disconnected
+                      ? "已自动断开移动数据。"
+                      : lim.disconnect_on_limit
+                        ? "已开启达量自动断网，正在断开移动数据。"
+                        : "当前为仅提示模式，未自动断网。"}
+                  </Text>
+                )}
+              </Stack>
+              {anyAutoDisconnected && (
+                <Button
+                  size="compact-xs"
+                  variant="white"
+                  color="red"
+                  onClick={() => navigate("cellular")}
+                >
+                  前往蜂窝网络
+                </Button>
+              )}
+            </Group>
+          </Alert>
+        )}
+        {overallAlert === "warn" && (
+          <Alert
+            color="orange"
+            variant="light"
+            radius="lg"
+            title="流量已达预警阈值"
+          >
+            <Stack gap={2}>
+              {dayAlert === "warn" && (
+                <Text size="sm">
+                  今日已用 {formatBytes(dayUsed)} / 日限额 {formatBytes(dayMax)}
+                  （{dayPct.toFixed(1)}% · 预警线 {Number(dlim.ratio) || 80}%）。
+                </Text>
+              )}
+              {monthAlert === "warn" && (
+                <Text size="sm">
+                  本月已用 {formatBytes(monthUsed)} / 月限额{" "}
+                  {formatBytes(monthMax)}（{monthPct.toFixed(1)}% · 预警线{" "}
+                  {Number(lim.ratio) || 80}%）。
+                </Text>
+              )}
+            </Stack>
+          </Alert>
+        )}
         <Panel
           title="流量管理"
           right={
             <RefreshButton resource={resource} disabled={dirty || op.busy} />
           }
         >
-          <Stack>
+          <Stack gap="md">
             <InfoGrid
               items={[
-                [
-                  "今日用量",
-                  t
-                    ? formatBytes(
-                        Number(t.today_rx_bytes ?? 0) +
-                          Number(t.today_tx_bytes ?? 0),
-                      )
-                    : null,
-                ],
-                ["本月用量", formatBytes(used)],
-                ["已配置限额", formatBytes(max)],
+                ["今日用量", formatBytes(dayUsed)],
+                ["日流量限额", dayActive ? formatBytes(dayMax) : "不限量"],
+                ["本月用量", formatBytes(monthUsed)],
+                ["月流量限额", monthActive ? formatBytes(monthMax) : "不限量"],
               ]}
             />
-            {max > 0 && used !== null && (
-              <Progress
-                value={Math.min(100, (100 * used) / max)}
-                color={used >= max ? "red" : "blue"}
-              />
+            {dayActive && dayUsed !== null && (
+              <Stack gap={4}>
+                <Group justify="space-between">
+                  <Text size="xs" c="dimmed">
+                    今日限额进度（{dlim.disconnect_on_limit ? "达量自动断网" : "仅提醒"}）
+                  </Text>
+                  <Text
+                    size="xs"
+                    fw={600}
+                    c={
+                      dayAlert === "exceeded"
+                        ? "red"
+                        : dayAlert === "warn"
+                          ? "orange"
+                          : "blue"
+                    }
+                  >
+                    {dayPct.toFixed(1)}%
+                  </Text>
+                </Group>
+                <Progress
+                  value={Math.min(100, dayPct)}
+                  size="md"
+                  radius="xl"
+                  color={
+                    dayAlert === "exceeded"
+                      ? "red"
+                      : dayAlert === "warn"
+                        ? "orange"
+                        : "blue"
+                  }
+                />
+              </Stack>
             )}
-            <Switch
-              label="启用流量限额"
-              checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
-              disabled={op.busy}
-            />
-            {enabled && (
-              <TextInput
-                label="限额 · GB"
-                inputMode="decimal"
-                value={gb}
-                onChange={(e) => setGb(e.target.value)}
-                disabled={op.busy}
-              />
+            {monthActive && monthUsed !== null && (
+              <Stack gap={4}>
+                <Group justify="space-between">
+                  <Text size="xs" c="dimmed">
+                    本月限额进度（{lim.disconnect_on_limit ? "达量自动断网" : "仅提醒"}）
+                  </Text>
+                  <Text
+                    size="xs"
+                    fw={600}
+                    c={
+                      monthAlert === "exceeded"
+                        ? "red"
+                        : monthAlert === "warn"
+                          ? "orange"
+                          : "blue"
+                    }
+                  >
+                    {monthPct.toFixed(1)}%
+                  </Text>
+                </Group>
+                <Progress
+                  value={Math.min(100, monthPct)}
+                  size="md"
+                  radius="xl"
+                  color={
+                    monthAlert === "exceeded"
+                      ? "red"
+                      : monthAlert === "warn"
+                        ? "orange"
+                        : "blue"
+                  }
+                />
+              </Stack>
             )}
+            <SimpleGrid cols={{ base: 1, md: 2 }} spacing="md">
+              <Box
+                p="md"
+                style={{
+                  borderRadius: "var(--mantine-radius-md)",
+                  border: "1px solid var(--mantine-color-default-border)",
+                }}
+              >
+                <Stack gap="sm">
+                  <Group justify="space-between">
+                    <Text fw={650} size="sm">
+                      日流量限额
+                    </Text>
+                    <Badge size="xs" variant="light" color={dailyEnabled ? "blue" : "gray"}>
+                      {dailyEnabled ? "已启用" : "不限量"}
+                    </Badge>
+                  </Group>
+                  <Switch
+                    label="启用日流量限额"
+                    description="每天 00:00 自动重新计数，可与月限额同时启用"
+                    checked={dailyEnabled}
+                    onChange={(e) => setDailyEnabled(e.target.checked)}
+                    disabled={op.busy}
+                  />
+                  {dailyEnabled && (
+                    <>
+                      <SimpleGrid cols={{ base: 1, sm: 2 }}>
+                        <TextInput
+                          label="日限额 · GB"
+                          inputMode="decimal"
+                          placeholder="例如 10"
+                          value={dailyGb}
+                          onChange={(e) => setDailyGb(e.target.value)}
+                          disabled={op.busy}
+                        />
+                        <NumberInput
+                          label="预警比例 · %"
+                          min={1}
+                          max={100}
+                          value={dailyRatio}
+                          onChange={(v) => setDailyRatio(Number(v) || 80)}
+                          disabled={op.busy}
+                        />
+                      </SimpleGrid>
+                      <Switch
+                        label="达量自动断网（日）"
+                        description="当日用满 100% 时自动断开移动数据（每日仅触发一次）；关闭则仅提醒"
+                        checked={dailyDisconnect}
+                        onChange={(e) => setDailyDisconnect(e.target.checked)}
+                        disabled={op.busy}
+                      />
+                    </>
+                  )}
+                </Stack>
+              </Box>
+
+              <Box
+                p="md"
+                style={{
+                  borderRadius: "var(--mantine-radius-md)",
+                  border: "1px solid var(--mantine-color-default-border)",
+                }}
+              >
+                <Stack gap="sm">
+                  <Group justify="space-between">
+                    <Text fw={650} size="sm">
+                      月流量限额
+                    </Text>
+                    <Badge size="xs" variant="light" color={enabled ? "blue" : "gray"}>
+                      {enabled ? "已启用" : "不限量"}
+                    </Badge>
+                  </Group>
+                  <Switch
+                    label="启用月流量限额"
+                    description="按每月结算日重新计数，关闭时显示“不限量”"
+                    checked={enabled}
+                    onChange={(e) => setEnabled(e.target.checked)}
+                    disabled={op.busy}
+                  />
+                  {enabled && (
+                    <>
+                      <SimpleGrid cols={{ base: 1, sm: 2 }}>
+                        <TextInput
+                          label="月限额 · GB"
+                          inputMode="decimal"
+                          placeholder="例如 100"
+                          value={gb}
+                          onChange={(e) => setGb(e.target.value)}
+                          disabled={op.busy}
+                        />
+                        <NumberInput
+                          label="预警比例 · %"
+                          min={1}
+                          max={100}
+                          value={ratio}
+                          onChange={(v) => setRatio(Number(v) || 80)}
+                          disabled={op.busy}
+                        />
+                      </SimpleGrid>
+                      <Switch
+                        label="达量自动断网（月）"
+                        description="当月用满 100% 时自动断开移动数据（每周期仅触发一次）；关闭则仅提醒"
+                        checked={disconnectOnLimit}
+                        onChange={(e) => setDisconnectOnLimit(e.target.checked)}
+                        disabled={op.busy}
+                      />
+                    </>
+                  )}
+                </Stack>
+              </Box>
+            </SimpleGrid>
             <Group justify="space-between">
               <Button variant="light" onClick={() => navigate("usage")}>
                 历史流量统计

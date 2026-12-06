@@ -30,6 +30,8 @@ const POWER_REARM_PERCENT: i64 = 3;
 const MAX_BLACKLIST_PHONES: usize = 64;
 const MAX_BLACKLIST_KEYWORDS: usize = 32;
 const MAX_KEYWORD_BYTES: usize = 128;
+const MAX_WEBHOOK_TEMPLATE_BYTES: usize = 4096;
+const MAX_WEBHOOK_CONTENT_TYPE_BYTES: usize = 128;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,8 +40,18 @@ struct Config {
     enabled: bool,
     method: String,
     webhook_url: String,
+    #[serde(default)]
+    webhook_body_template: String,
+    #[serde(default)]
+    webhook_content_type: String,
+    #[serde(default)]
+    webhook_forward_device_info: bool,
     dingtalk_webhook: String,
     dingtalk_secret: String,
+    #[serde(default)]
+    wecom_webhook: String,
+    #[serde(default)]
+    wecom_forward_device_info: bool,
     #[serde(default)]
     sms_to_phone: Vec<String>,
     #[serde(default)]
@@ -89,8 +101,13 @@ impl Default for Config {
             enabled: false,
             method: "webhook".into(),
             webhook_url: String::new(),
+            webhook_body_template: String::new(),
+            webhook_content_type: String::new(),
+            webhook_forward_device_info: false,
             dingtalk_webhook: String::new(),
             dingtalk_secret: String::new(),
+            wecom_webhook: String::new(),
+            wecom_forward_device_info: false,
             sms_to_phone: Vec::new(),
             sms_quota_date: String::new(),
             sms_quota_used: 0,
@@ -114,14 +131,24 @@ impl Default for Config {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Update {
     pub enabled: bool,
     pub method: String,
     pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_body_template: Option<String>,
+    #[serde(default)]
+    pub webhook_content_type: Option<String>,
+    #[serde(default)]
+    pub webhook_forward_device_info: Option<bool>,
     pub dingtalk_webhook: Option<String>,
     pub dingtalk_secret: Option<String>,
+    #[serde(default)]
+    pub wecom_webhook: Option<String>,
+    #[serde(default)]
+    pub wecom_forward_device_info: Option<bool>,
     pub sms_to_phone: Option<Vec<String>>,
     pub smtp: Option<smtp_forward::Update>,
     pub power_forward_enabled: Option<bool>,
@@ -151,8 +178,11 @@ pub struct Message {
 pub struct Destination {
     method: String,
     webhook_url: String,
+    webhook_body_template: String,
+    webhook_content_type: String,
     dingtalk_webhook: String,
     dingtalk_secret: String,
+    wecom_webhook: String,
     sms_to_phone: Vec<String>,
     smtp: smtp_forward::Settings,
     include_device_info: bool,
@@ -428,11 +458,160 @@ fn destination(raw: &str, method: &str) -> Result<Url, String> {
         || !host.contains('.')
         || host.ends_with(".local")
         || host.ends_with(".internal")
-        || method == "dingtalk" && (host != "oapi.dingtalk.com" || url.path() != "/robot/send")
+        || (method == "dingtalk" && (host != "oapi.dingtalk.com" || url.path() != "/robot/send"))
+        || (method == "wecom"
+            && (host != "qyapi.weixin.qq.com"
+                || url.path() != "/cgi-bin/webhook/send"
+                || !url
+                    .query_pairs()
+                    .any(|(k, v)| k == "key" && !v.trim().is_empty())))
     {
         return Err("invalid_destination".into());
     }
     Ok(url)
+}
+
+fn valid_webhook_content_type(ct: &str) -> bool {
+    if ct.is_empty() {
+        return true;
+    }
+    ct.len() <= MAX_WEBHOOK_CONTENT_TYPE_BYTES
+        && !ct.chars().any(char::is_control)
+        && ct.contains('/')
+}
+
+fn is_json_content_type(ct: &str) -> bool {
+    let media = ct.split(';').next().unwrap_or("").trim();
+    media.is_empty()
+        || media.eq_ignore_ascii_case("application/json")
+        || media.to_ascii_lowercase().ends_with("+json")
+}
+
+fn is_form_content_type(ct: &str) -> bool {
+    ct.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+}
+
+fn json_escape_inner(value: &str) -> String {
+    let serialized = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
+    serialized[1..serialized.len() - 1].to_owned()
+}
+
+fn form_urlencode(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                let _ = write!(&mut out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn render_webhook_template(
+    template: &str,
+    content_type: &str,
+    message: &Message,
+    nickname: &str,
+    info: Option<&DeviceInfo>,
+) -> Result<Vec<u8>, String> {
+    let kind_str = match message.kind {
+        Kind::Sms => "sms",
+        Kind::Power => "power",
+        Kind::Device => "device",
+    };
+    let text_val = if message.kind == Kind::Device {
+        info.map(DeviceInfo::details)
+            .unwrap_or_else(|| "设备信息暂不可用".into())
+    } else {
+        message.text.clone()
+    };
+    let title_val = match message.kind {
+        Kind::Device => "设备信息".to_owned(),
+        Kind::Power => "电源状态通知".to_owned(),
+        Kind::Sms => format!("新短信来自 {}", message.from),
+    };
+    let device_info_val = info.map(DeviceInfo::details).unwrap_or_default();
+    let content_val = dingtalk_content(message, info);
+
+    let json_mode = is_json_content_type(content_type);
+    let form_mode = is_form_content_type(content_type);
+    let encode = |raw: &str| -> String {
+        if json_mode {
+            json_escape_inner(raw)
+        } else if form_mode {
+            form_urlencode(raw)
+        } else {
+            raw.to_owned()
+        }
+    };
+
+    // Single-pass template expansion so SMS content containing `{{...}}` is never re-expanded.
+    let mut out = String::with_capacity(template.len() + text_val.len() + 64);
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let key = after[..end].trim();
+            let replacement = match key {
+                "from" => Some(encode(&message.from)),
+                "text" => Some(encode(&text_val)),
+                "date" => Some(encode(&message.date)),
+                "kind" => Some(encode(kind_str)),
+                "title" => Some(encode(&title_val)),
+                "content" => Some(encode(&content_val)),
+                "device_info" => Some(encode(&device_info_val)),
+                "nickname" => Some(encode(nickname)),
+                _ => None,
+            };
+            if let Some(val) = replacement {
+                out.push_str(&val);
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        out.push_str("{{");
+        rest = after;
+    }
+    out.push_str(rest);
+
+    if json_mode {
+        serde_json::from_str::<Value>(&out).map_err(|_| "invalid_template")?;
+    }
+    Ok(out.into_bytes())
+}
+
+fn valid_webhook_template(template: &str, content_type: &str) -> bool {
+    if template.is_empty() {
+        return true;
+    }
+    if template.len() > MAX_WEBHOOK_TEMPLATE_BYTES
+        || !template
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+    {
+        return false;
+    }
+    if is_json_content_type(content_type) {
+        let sample = Message {
+            from: "10086".into(),
+            text: "hello \"world\"\nline2".into(),
+            date: "2026-01-01 12:00:00".into(),
+            kind: Kind::Sms,
+        };
+        return render_webhook_template(template, content_type, &sample, "U50", None).is_ok();
+    }
+    true
 }
 
 fn valid_phone(value: &str) -> bool {
@@ -507,10 +686,12 @@ fn valid_config(config: &Config) -> bool {
     config.schema == 1
         && matches!(
             config.method.as_str(),
-            "webhook" | "dingtalk" | "sms" | "smtp"
+            "webhook" | "dingtalk" | "wecom" | "sms" | "smtp"
         )
         && config.dingtalk_secret.len() <= 256
         && !config.dingtalk_secret.chars().any(char::is_control)
+        && valid_webhook_content_type(&config.webhook_content_type)
+        && valid_webhook_template(&config.webhook_body_template, &config.webhook_content_type)
         && config.seen.len() <= MAX_SEEN
         && config.sms_to_phone.len() <= MAX_SMS_TARGETS
         && config.sms_to_phone.iter().all(|phone| valid_phone(phone))
@@ -565,10 +746,13 @@ fn valid_config(config: &Config) -> bool {
         && (config.webhook_url.is_empty() || destination(&config.webhook_url, "webhook").is_ok())
         && (config.dingtalk_webhook.is_empty()
             || destination(&config.dingtalk_webhook, "dingtalk").is_ok())
+        && (config.wecom_webhook.is_empty()
+            || destination(&config.wecom_webhook, "wecom").is_ok())
         && (!config.enabled
             || match config.method.as_str() {
                 "webhook" => !config.webhook_url.is_empty(),
                 "dingtalk" => !config.dingtalk_webhook.is_empty(),
+                "wecom" => !config.wecom_webhook.is_empty(),
                 "sms" => !config.sms_to_phone.is_empty(),
                 "smtp" => config.smtp.configured(),
                 _ => false,
@@ -671,6 +855,10 @@ pub(crate) fn delivery_result_code(result: &Result<(), String>) -> &'static str 
         Err(error) if error == "message_too_long" => "message_too_long",
         Err(error) if error == "smtp_auth_failed" => "smtp_auth_failed",
         Err(error) if error == "smtp_auth_temporary" => "smtp_auth_temporary",
+        Err(error) if error == "dingtalk_keyword_mismatch" => "dingtalk_keyword_mismatch",
+        Err(error) if error == "dingtalk_sign_failed" => "dingtalk_sign_failed",
+        Err(error) if error == "wecom_invalid_key" => "wecom_invalid_key",
+        Err(error) if error == "invalid_template" => "invalid_template",
         Err(error) if error == "forward_storage_failed" => "storage_failed",
         Err(_) => "delivery_failed",
     }
@@ -712,6 +900,7 @@ impl Forwarder {
             "webhook_configured":!self.config.webhook_url.is_empty(),
             "dingtalk_configured":!self.config.dingtalk_webhook.is_empty(),
             "dingtalk_secret_configured":!self.config.dingtalk_secret.is_empty(),
+            "wecom_configured":!self.config.wecom_webhook.is_empty(),
             "sms_configured":!self.config.sms_to_phone.is_empty(),
             "sms_daily_remaining":remaining,
             "smtp_configured":self.config.smtp.configured(),
@@ -726,6 +915,8 @@ impl Forwarder {
             "device_info_supported":true,
             "smtp_forward_device_info":self.config.smtp_forward_device_info,
             "dingtalk_forward_device_info":self.config.dingtalk_forward_device_info,
+            "wecom_forward_device_info":self.config.wecom_forward_device_info,
+            "webhook_forward_device_info":self.config.webhook_forward_device_info,
             "sms_forward_device_info":self.config.sms_forward_device_info,
             "last_result":self.last_result})
     }
@@ -735,8 +926,14 @@ impl Forwarder {
     pub fn app_config(&self) -> Value {
         let c = &self.config;
         json!({"enabled":c.enabled,"method":c.method,
-            "webhook_url":c.webhook_url,"dingtalk_webhook":c.dingtalk_webhook,
+            "webhook_url":c.webhook_url,
+            "webhook_body_template":c.webhook_body_template,
+            "webhook_content_type":c.webhook_content_type,
+            "webhook_forward_device_info":c.webhook_forward_device_info,
+            "dingtalk_webhook":c.dingtalk_webhook,
             "dingtalk_secret_configured":!c.dingtalk_secret.is_empty(),
+            "wecom_webhook":c.wecom_webhook,
+            "wecom_forward_device_info":c.wecom_forward_device_info,
             "sms_to_phone":c.sms_to_phone,
             "smtp":{"host":c.smtp.host,"port":c.smtp.port,"username":c.smtp.username,
                 "to":c.smtp.to,"password_configured":!c.smtp.password.is_empty()},
@@ -805,13 +1002,28 @@ impl Forwarder {
         let reset_power_baseline = power_change.is_some()
             || next.enabled && !self.config.enabled && next.power_forward_enabled;
         if let Some(url) = input.webhook_url {
-            next.webhook_url = url;
+            next.webhook_url = url.trim().to_owned();
+        }
+        if let Some(template) = input.webhook_body_template {
+            next.webhook_body_template = template;
+        }
+        if let Some(ct) = input.webhook_content_type {
+            next.webhook_content_type = ct.trim().to_owned();
+        }
+        if let Some(enabled) = input.webhook_forward_device_info {
+            next.webhook_forward_device_info = enabled;
         }
         if let Some(url) = input.dingtalk_webhook {
-            next.dingtalk_webhook = url;
+            next.dingtalk_webhook = url.trim().to_owned();
         }
         if let Some(secret) = input.dingtalk_secret {
-            next.dingtalk_secret = secret;
+            next.dingtalk_secret = secret.trim().to_owned();
+        }
+        if let Some(url) = input.wecom_webhook {
+            next.wecom_webhook = url.trim().to_owned();
+        }
+        if let Some(enabled) = input.wecom_forward_device_info {
+            next.wecom_forward_device_info = enabled;
         }
         if let Some(phones) = input.sms_to_phone {
             next.sms_to_phone = phones;
@@ -971,14 +1183,19 @@ impl Forwarder {
         let include_device_info = match self.config.method.as_str() {
             "smtp" => self.config.smtp_forward_device_info,
             "dingtalk" => self.config.dingtalk_forward_device_info,
+            "wecom" => self.config.wecom_forward_device_info,
+            "webhook" => self.config.webhook_forward_device_info,
             "sms" => self.config.sms_forward_device_info,
             _ => false,
         };
         Destination {
             method: self.config.method.clone(),
             webhook_url: self.config.webhook_url.clone(),
+            webhook_body_template: self.config.webhook_body_template.clone(),
+            webhook_content_type: self.config.webhook_content_type.clone(),
             dingtalk_webhook: self.config.dingtalk_webhook.clone(),
             dingtalk_secret: self.config.dingtalk_secret.clone(),
+            wecom_webhook: self.config.wecom_webhook.clone(),
             sms_to_phone: self.config.sms_to_phone.clone(),
             smtp: self.config.smtp.clone(),
             include_device_info,
@@ -1143,17 +1360,22 @@ fn pinned_client(host: &str, addresses: &[SocketAddr]) -> Result<Client, String>
         .map_err(|_| "destination_unavailable".into())
 }
 
-async fn trusted_timestamp_ms(origin: &str) -> Result<String, String> {
-    let mut url = destination(origin, "webhook").map_err(|_| "clock_unavailable")?;
-    url.set_path("/api/health");
-    url.set_query(None);
+async fn fetch_http_date_ms(url: Url, require_success: bool, head_first: bool) -> Result<String, String> {
     let client = public_client(&url).await.map_err(|_| "clock_unavailable")?;
+    if head_first
+        && let Ok(response) = client.head(url.clone()).send().await
+        && (!require_success || response.status().is_success())
+        && let Some(date) = response.headers().get(DATE).and_then(|v| v.to_str().ok())
+        && let Ok(ms) = timestamp_from_http_date(date)
+    {
+        return Ok(ms);
+    }
     let response = client
         .get(url)
         .send()
         .await
         .map_err(|_| "clock_unavailable")?;
-    if !response.status().is_success() {
+    if require_success && !response.status().is_success() {
         return Err("clock_unavailable".into());
     }
     let date = response
@@ -1163,6 +1385,25 @@ async fn trusted_timestamp_ms(origin: &str) -> Result<String, String> {
         .to_str()
         .map_err(|_| "clock_unavailable")?;
     timestamp_from_http_date(date)
+}
+
+async fn trusted_timestamp_ms(origin: &str, target: &Url) -> Result<String, String> {
+    if !origin.is_empty()
+        && let Ok(mut url) = destination(origin, "webhook")
+    {
+        url.set_path("/api/health");
+        url.set_query(None);
+        if let Ok(ms) = fetch_http_date_ms(url, true, false).await {
+            return Ok(ms);
+        }
+    }
+    // Fall back to the target service's own HTTP Date header (e.g. oapi.dingtalk.com)
+    // so DingTalk signing works reliably without NMS enrollment and regardless of
+    // device local wall-clock timezone offsets.
+    let mut probe = target.clone();
+    probe.set_query(None);
+    probe.set_fragment(None);
+    fetch_http_date_ms(probe, false, true).await
 }
 
 fn timestamp_from_http_date(date: &str) -> Result<String, String> {
@@ -1227,26 +1468,54 @@ pub async fn deliver(
     }
     let method = destination_config.method.as_str();
     let mut url = destination(
-        if method == "dingtalk" {
-            &destination_config.dingtalk_webhook
-        } else {
-            &destination_config.webhook_url
+        match method {
+            "dingtalk" => &destination_config.dingtalk_webhook,
+            "wecom" => &destination_config.wecom_webhook,
+            _ => &destination_config.webhook_url,
         },
         method,
     )?;
+    if method == "webhook" && !destination_config.webhook_body_template.trim().is_empty() {
+        let ct = if destination_config.webhook_content_type.trim().is_empty() {
+            "application/json"
+        } else {
+            destination_config.webhook_content_type.trim()
+        };
+        let bytes = render_webhook_template(
+            &destination_config.webhook_body_template,
+            ct,
+            message,
+            &destination_config.nickname,
+            destination_config.device_info.as_ref(),
+        )?;
+        let client = public_client(&url).await?;
+        return post_bytes(&client, url, bytes, ct, method).await;
+    }
     let body = if method == "dingtalk" {
         if !destination_config.dingtalk_secret.is_empty() {
-            let timestamp = trusted_timestamp_ms(time_origin).await?;
+            let timestamp = trusted_timestamp_ms(time_origin, &url).await?;
             let text = format!("{timestamp}\n{}", destination_config.dingtalk_secret);
             let key = hmac::Key::new(
                 hmac::HMAC_SHA256,
                 destination_config.dingtalk_secret.as_bytes(),
             );
             let signature = STANDARD.encode(hmac::sign(&key, text.as_bytes()).as_ref());
-            url.query_pairs_mut()
-                .append_pair("timestamp", &timestamp)
+            let kept: Vec<(String, String)> = url
+                .query_pairs()
+                .filter(|(k, _)| k != "timestamp" && k != "sign")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let mut qp = url.query_pairs_mut();
+            qp.clear();
+            for (k, v) in kept {
+                qp.append_pair(&k, &v);
+            }
+            qp.append_pair("timestamp", &timestamp)
                 .append_pair("sign", &signature);
         }
+        let content = dingtalk_content(message, destination_config.device_info.as_ref());
+        json!({"msgtype":"text","text":{"content":content}})
+    } else if method == "wecom" {
         let content = dingtalk_content(message, destination_config.device_info.as_ref());
         json!({"msgtype":"text","text":{"content":content}})
     } else if message.kind == Kind::Device {
@@ -1256,9 +1525,18 @@ pub async fn deliver(
             .ok_or("source_unavailable")?;
         json!({"kind":"device","text":info.details(),"date":message.date})
     } else if message.kind == Kind::Power {
-        json!({"kind":"power","from":message.from,"text":message.text,"date":message.date})
+        let mut obj =
+            json!({"kind":"power","from":message.from,"text":message.text,"date":message.date});
+        if let Some(info) = destination_config.device_info.as_ref() {
+            obj["device_info"] = json!(info.details());
+        }
+        obj
     } else {
-        json!({"from":message.from,"text":message.text,"date":message.date})
+        let mut obj = json!({"from":message.from,"text":message.text,"date":message.date});
+        if let Some(info) = destination_config.device_info.as_ref() {
+            obj["device_info"] = json!(info.details());
+        }
+        obj
     };
     let client = public_client(&url).await?;
     post_payload(&client, url, &body, method).await
@@ -1326,9 +1604,19 @@ async fn deliver_sms(destination_config: &Destination, message: &Message) -> Res
 
 async fn post_payload(client: &Client, url: Url, body: &Value, method: &str) -> Result<(), String> {
     let request = serde_json::to_vec(body).map_err(|_| "delivery_failed")?;
+    post_bytes(client, url, request, "application/json", method).await
+}
+
+async fn post_bytes(
+    client: &Client,
+    url: Url,
+    request: Vec<u8>,
+    content_type: &str,
+    method: &str,
+) -> Result<(), String> {
     let mut response = client
         .post(url)
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .body(request)
         .send()
         .await
@@ -1343,13 +1631,35 @@ async fn post_payload(client: &Client, url: Url, body: &Value, method: &str) -> 
         }
         bytes.extend_from_slice(&chunk);
     }
-    if method == "dingtalk"
-        && serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|value| value.get("errcode").and_then(Value::as_i64))
-            != Some(0)
-    {
-        return Err("delivery_failed".into());
+    if method == "dingtalk" || method == "wecom" {
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        let errcode = parsed
+            .as_ref()
+            .and_then(|value| value.get("errcode").and_then(Value::as_i64));
+        if errcode != Some(0) {
+            let errmsg = parsed
+                .as_ref()
+                .and_then(|value| value.get("errmsg").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if method == "dingtalk" && errcode == Some(310000) {
+                if errmsg.contains("keyword") {
+                    return Err("dingtalk_keyword_mismatch".into());
+                }
+                if errmsg.contains("sign") || errmsg.contains("timestamp") {
+                    return Err("dingtalk_sign_failed".into());
+                }
+            }
+            if method == "wecom" {
+                if errcode == Some(93000) || errmsg.contains("invalid webhook") {
+                    return Err("wecom_invalid_key".into());
+                }
+                if errcode == Some(45009) {
+                    return Err("rate_limited".into());
+                }
+            }
+            return Err("delivery_failed".into());
+        }
     }
     Ok(())
 }
@@ -1445,6 +1755,7 @@ mod tests {
             smtp_forward_device_info: None,
             dingtalk_forward_device_info: None,
             sms_forward_device_info: None,
+            ..Default::default()
         };
         let empty = json!({"stale":false,"truncated":false,"list":[]});
         let status = manager
@@ -1528,6 +1839,7 @@ mod tests {
                     smtp_forward_device_info: None,
                     dingtalk_forward_device_info: None,
                     sms_forward_device_info: None,
+                    ..Default::default()
                 },
                 Some(&old),
                 None,
@@ -1620,6 +1932,7 @@ mod tests {
             smtp_forward_device_info: None,
             dingtalk_forward_device_info: None,
             sms_forward_device_info: None,
+            ..Default::default()
         };
         assert_eq!(
             manager
@@ -1872,6 +2185,7 @@ mod tests {
             smtp_forward_device_info: None,
             dingtalk_forward_device_info: None,
             sms_forward_device_info: None,
+            ..Default::default()
         };
         let status = manager
             .update(
@@ -1947,7 +2261,8 @@ mod tests {
                         nickname: None,
                         smtp_forward_device_info: None,
                         dingtalk_forward_device_info: None,
-                        sms_forward_device_info: None
+                        sms_forward_device_info: None,
+                        ..Default::default()
                     },
                     Some(&old),
                     None
@@ -2485,6 +2800,129 @@ mod tests {
             )
             .await
             .is_err()
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn wecom_destination_and_webhook_templates_work() {
+        assert!(
+            destination(
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc-123",
+                "wecom"
+            )
+            .is_ok()
+        );
+        assert!(
+            destination("https://qyapi.weixin.qq.com/cgi-bin/webhook/send", "wecom").is_err()
+        );
+        assert!(destination("https://example.com/cgi-bin/webhook/send?key=1", "wecom").is_err());
+
+        let msg = Message {
+            from: "10086".into(),
+            text: "验证码 \"123456\"\n切勿泄露 {{nickname}}".into(),
+            date: "2026-12-06 20:00:00".into(),
+            kind: Kind::Sms,
+        };
+        let json_tpl = r#"{"msg_type":"text","content":{"text":"[{{nickname}}] {{from}}: {{text}} ({{date}})"}}"#;
+        let bytes = render_webhook_template(json_tpl, "application/json", &msg, "U50Pro", None)
+            .expect("valid JSON template");
+        let parsed: Value = serde_json::from_slice(&bytes).expect("valid JSON output");
+        assert_eq!(parsed["msg_type"], "text");
+        assert_eq!(
+            parsed["content"]["text"],
+            "[U50Pro] 10086: 验证码 \"123456\"\n切勿泄露 {{nickname}} (2026-12-06 20:00:00)"
+        );
+
+        let form_tpl = "title={{title}}&desp={{text}}";
+        let form_bytes = render_webhook_template(
+            form_tpl,
+            "application/x-www-form-urlencoded",
+            &msg,
+            "U50Pro",
+            None,
+        )
+        .expect("form template");
+        let form_str = String::from_utf8(form_bytes).unwrap();
+        assert!(form_str.starts_with("title="));
+        assert!(form_str.contains("&desp="));
+        assert!(!form_str.contains('\n'));
+
+        assert!(!valid_webhook_template("{invalid json", "application/json"));
+        assert!(valid_webhook_template("plain {{content}}", "text/plain; charset=utf-8"));
+    }
+
+    #[tokio::test]
+    async fn dingtalk_and_wecom_error_codes_are_mapped() {
+        let app = Router::new()
+            .route(
+                "/dt-kw",
+                post(|| async {
+                    Json(json!({"errcode": 310000, "errmsg": "keywords not in content"}))
+                }),
+            )
+            .route(
+                "/dt-sign",
+                post(|| async {
+                    Json(json!({"errcode": 310000, "errmsg": "sign not match"}))
+                }),
+            )
+            .route(
+                "/wecom-ok",
+                post(|| async { Json(json!({"errcode": 0, "errmsg": "ok"})) }),
+            )
+            .route(
+                "/wecom-bad",
+                post(|| async {
+                    Json(json!({"errcode": 93000, "errmsg": "invalid webhook url"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            post_payload(
+                &client,
+                format!("http://{addr}/dt-kw").parse().unwrap(),
+                &json!({}),
+                "dingtalk"
+            )
+            .await
+            .unwrap_err(),
+            "dingtalk_keyword_mismatch"
+        );
+        assert_eq!(
+            post_payload(
+                &client,
+                format!("http://{addr}/dt-sign").parse().unwrap(),
+                &json!({}),
+                "dingtalk"
+            )
+            .await
+            .unwrap_err(),
+            "dingtalk_sign_failed"
+        );
+        assert!(
+            post_payload(
+                &client,
+                format!("http://{addr}/wecom-ok").parse().unwrap(),
+                &json!({}),
+                "wecom"
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(
+            post_payload(
+                &client,
+                format!("http://{addr}/wecom-bad").parse().unwrap(),
+                &json!({}),
+                "wecom"
+            )
+            .await
+            .unwrap_err(),
+            "wecom_invalid_key"
         );
         server.abort();
     }

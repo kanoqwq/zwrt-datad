@@ -55,26 +55,47 @@ import {
 import {
   Activity,
   ArrowRight,
+  BatteryCharging,
+  Cable,
+  ChartNoAxesCombined,
   Check,
   ChevronRight,
   Database,
+  FileClock,
   FolderOpen,
+  Globe,
+  HardDrive,
+  History,
+  Info,
   LayoutDashboard,
   LogOut,
+  Monitor,
   Moon,
   Radio,
   RefreshCw,
+  Shield,
   ShieldAlert,
   Sun,
+  Terminal,
+  Users,
   Wifi,
+  X,
   Zap,
   Settings,
   Antenna,
   MessageSquare,
   Network,
 } from "lucide-react";
+import {
+  DEFAULT_SIDEBAR_PINS,
+  MAX_SIDEBAR_PINS,
+  loadPinnedIds,
+  movePinnedId,
+  savePinnedIds,
+  togglePinnedId,
+} from "./sidebar-menu.js";
 import { createLoginPreferences } from "../login-preferences.js";
-import { Client, display } from "../core.js";
+import { Client, display, formatBytes } from "../core.js";
 import { usePageApi } from "./hooks.jsx";
 import { EfsClient } from "../efs.js";
 import { deviceProfiles, saveDeviceProfile } from "../device-profiles.js";
@@ -93,58 +114,95 @@ import "@mantine/charts/styles.css";
 import "./style.css";
 import { OemReminder } from "./oem-reminder.jsx";
 
+const loadOverview = () => import("./overview.jsx");
+const loadSignal = () => import("./signal-page.jsx");
+const loadEfs = () => import("./efs-pages.jsx");
+const loadNetwork = () => import("./network-pages.jsx");
+const loadSms = () => import("./sms-page.jsx");
+const loadApn = () => import("./apn-page.jsx");
+const loadWifi = () => import("./wifi-page.jsx");
+const loadClients = () => import("./clients-page.jsx");
+const loadSettings = () => import("./settings-pages.jsx");
+const loadAutomation = () => import("./automation-pages.jsx");
+const loadForward = () => import("./forward-page.jsx");
+const loadNms = () => import("./nms-page.jsx");
+const loadDevui = () => import("./devui-page.jsx");
+const loadBattery = () => import("./battery-page.jsx");
+const loadTools = () => import("./device-tools.jsx");
+const pagePrefetchers = {
+  overview: loadOverview,
+  params: loadNetwork,
+  bands: loadNetwork,
+  "cell-lock": loadNetwork,
+  sms: loadSms,
+  apn: loadApn,
+  wifi: loadWifi,
+  clients: loadClients,
+  signal: loadSignal,
+  efs: loadEfs,
+  nv: loadEfs,
+  settings: loadSettings,
+  cellular: loadSettings,
+  lan: loadSettings,
+  usage: loadSettings,
+  traffic: loadSettings,
+  device: loadSettings,
+  tasks: loadAutomation,
+  activity: loadAutomation,
+  recovery: loadAutomation,
+  forward: loadForward,
+  nms: loadNms,
+  devui: loadDevui,
+  battery: loadBattery,
+  shell: loadTools,
+  ota: loadTools,
+  oem: loadTools,
+};
+const prefetched = new Set();
+function prefetchPage(id) {
+  if (prefetched.has(id)) return;
+  const loader = pagePrefetchers[id];
+  if (!loader) return;
+  prefetched.add(id);
+  void loader().catch(() => prefetched.delete(id));
+}
 const OverviewPage = lazy(() =>
-  import("./overview.jsx").then((m) => ({ default: m.OverviewPage })),
+  loadOverview().then((m) => ({ default: m.OverviewPage })),
 );
 const SignalPage = lazy(() =>
-  import("./signal-page.jsx").then((m) => ({ default: m.SignalPage })),
+  loadSignal().then((m) => ({ default: m.SignalPage })),
 );
-const EfsPage = lazy(() =>
-  import("./efs-pages.jsx").then((m) => ({ default: m.EfsPage })),
-);
-const NvPage = lazy(() =>
-  import("./efs-pages.jsx").then((m) => ({ default: m.NvPage })),
-);
+const EfsPage = lazy(() => loadEfs().then((m) => ({ default: m.EfsPage })));
+const NvPage = lazy(() => loadEfs().then((m) => ({ default: m.NvPage })));
 const lazyExport = (path, name) =>
   lazy(() => path().then((m) => ({ default: m[name] })));
-const ParamsPage = lazyExport(
-  () => import("./network-pages.jsx"),
-  "ParamsPage",
-);
-const BandPage = lazyExport(() => import("./network-pages.jsx"), "BandPage");
-const CellLockPage = lazyExport(
-  () => import("./network-pages.jsx"),
-  "CellLockPage",
-);
-const SmsPage = lazyExport(() => import("./sms-page.jsx"), "SmsPage");
-const ApnPage = lazyExport(() => import("./apn-page.jsx"), "ApnPage");
-const WifiPage = lazyExport(() => import("./wifi-page.jsx"), "WifiPage");
+const ParamsPage = lazyExport(loadNetwork, "ParamsPage");
+const BandPage = lazyExport(loadNetwork, "BandPage");
+const CellLockPage = lazyExport(loadNetwork, "CellLockPage");
+const SmsPage = lazyExport(loadSms, "SmsPage");
+const ApnPage = lazyExport(loadApn, "ApnPage");
+const WifiPage = lazyExport(loadWifi, "WifiPage");
+const ClientsPage = lazyExport(loadClients, "ClientsPage");
 const settingsPages = Object.fromEntries(
   ["Settings", "Cellular", "Lan", "Usage", "Traffic", "Device"].map((name) => [
     name.toLowerCase(),
-    lazyExport(() => import("./settings-pages.jsx"), name + "Page"),
+    lazyExport(loadSettings, name + "Page"),
   ]),
 );
 const automationPages = Object.fromEntries(
   ["Tasks", "Activity", "Recovery"].map((name) => [
     name.toLowerCase(),
-    lazyExport(() => import("./automation-pages.jsx"), name + "Page"),
+    lazyExport(loadAutomation, name + "Page"),
   ]),
 );
-const ForwardPage = lazyExport(
-  () => import("./forward-page.jsx"),
-  "ForwardPage",
-);
-const NmsPage = lazyExport(() => import("./nms-page.jsx"), "NmsPage");
-const DevuiPage = lazyExport(() => import("./devui-page.jsx"), "DevuiPage");
-const BatteryPage = lazyExport(
-  () => import("./battery-page.jsx"),
-  "BatteryPage",
-);
+const ForwardPage = lazyExport(loadForward, "ForwardPage");
+const NmsPage = lazyExport(loadNms, "NmsPage");
+const DevuiPage = lazyExport(loadDevui, "DevuiPage");
+const BatteryPage = lazyExport(loadBattery, "BatteryPage");
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem"].map((name) => [
     name.toLowerCase(),
-    lazyExport(() => import("./device-tools.jsx"), name + "Page"),
+    lazyExport(loadTools, name + "Page"),
   ]),
 );
 const pages = [
@@ -197,28 +255,29 @@ const pages = [
     caption: "查询 NV 参数，生成和管理设备配置。",
   },
   ...[
-    ["cell-lock", "小区锁定"],
-    ["apn", "APN 管理"],
-    ["wifi", "热点设置"],
-    ["cellular", "蜂窝网络"],
-    ["lan", "LAN 设置"],
-    ["traffic", "流量管理"],
-    ["usage", "历史流量统计"],
-    ["device", "设备信息"],
-    ["forward", "短信转发"],
-    ["tasks", "定时任务"],
-    ["activity", "通知与执行记录"],
-    ["recovery", "断网自动恢复"],
-    ["shell", "Root Shell"],
-    ["ota", "datad 更新"],
-    ["nms", "NMS 远程管理"],
-    ["oem", "官方后台避让"],
-    ["devui", "屏幕 UI (DevUI)"],
-    ["battery", "电池监控与曲线"],
-  ].map(([id, label]) => ({
+    ["cell-lock", "小区锁定", Antenna],
+    ["apn", "APN 管理", Network],
+    ["wifi", "热点设置", Wifi],
+    ["clients", "已连设备", Users],
+    ["cellular", "蜂窝网络", Radio],
+    ["lan", "LAN 设置", Cable],
+    ["traffic", "流量管理", ChartNoAxesCombined],
+    ["usage", "历史流量统计", History],
+    ["device", "设备信息", Info],
+    ["forward", "短信转发", MessageSquare],
+    ["tasks", "定时任务", FileClock],
+    ["activity", "通知与执行记录", History],
+    ["recovery", "断网自动恢复", RefreshCw],
+    ["shell", "Root Shell", Terminal],
+    ["ota", "datad 更新", HardDrive],
+    ["nms", "NMS 远程管理", Globe],
+    ["oem", "官方后台避让", Shield],
+    ["devui", "屏幕 UI (DevUI)", Monitor],
+    ["battery", "电池监控与曲线", BatteryCharging],
+  ].map(([id, label, icon]) => ({
     id,
     label,
-    icon: Settings,
+    icon: icon ?? Settings,
     caption: "设备配置与运行状态。",
   })),
 ];
@@ -231,6 +290,7 @@ function PageContent({ page }) {
     sms: SmsPage,
     apn: ApnPage,
     wifi: WifiPage,
+    clients: ClientsPage,
     signal: SignalPage,
     forward: ForwardPage,
     nms: NmsPage,
@@ -594,8 +654,9 @@ function Login({ api, onConnected }) {
       </div>
       <Center className="login-form-area" p="lg">
         <motion.div
-          initial={{ opacity: 0, y: 12 }}
+          initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
           className="login-container"
         >
           <Stack gap={28}>
@@ -763,7 +824,40 @@ function App() {
     [dangerAccepted, setDangerAccepted] = useState(false),
     [refreshTick, setRefreshTick] = useState(0),
     [online, setOnline] = useState(true),
-    [networkTarget, setNetworkTarget] = useState(null);
+    [networkTarget, setNetworkTarget] = useState(null),
+    [trafficAlert, setTrafficAlert] = useState(null),
+    [dismissedAlertLevel, setDismissedAlertLevel] = useState(null),
+    [pinnedNav, setPinnedNav] = useState(() => loadPinnedIds());
+  const pinnedNavRef = useRef(pinnedNav);
+  pinnedNavRef.current = pinnedNav;
+  const togglePinnedNav = useCallback((id) => {
+    const res = togglePinnedId(pinnedNavRef.current, id);
+    if (res.changed) {
+      pinnedNavRef.current = res.next;
+      savePinnedIds(res.next);
+      setPinnedNav(res.next);
+    }
+    return res;
+  }, []);
+  const movePinnedNav = useCallback((fromIndex, toIndex) => {
+    const next = movePinnedId(pinnedNavRef.current, fromIndex, toIndex);
+    pinnedNavRef.current = next;
+    savePinnedIds(next);
+    setPinnedNav(next);
+  }, []);
+  const reorderPinnedNav = useCallback((orderedVisibleIds) => {
+    const current = pinnedNavRef.current;
+    const visibleSet = new Set(orderedVisibleIds);
+    const hidden = current.filter((id) => !visibleSet.has(id));
+    const next = savePinnedIds([...orderedVisibleIds, ...hidden]);
+    pinnedNavRef.current = next;
+    setPinnedNav(next);
+  }, []);
+  const resetPinnedNav = useCallback(() => {
+    const next = savePinnedIds([...DEFAULT_SIDEBAR_PINS]);
+    pinnedNavRef.current = next;
+    setPinnedNav(next);
+  }, []);
   const desktop = useMediaQuery("(min-width: 48em)"),
     reducedMotion = useReducedMotion();
   useEffect(() => {
@@ -787,9 +881,45 @@ function App() {
   const signalCache = (services.current.signalCache ??= new SignalSummaryStore(
     api.base.href,
   ));
+  const updateTrafficAlert = useCallback((snapshot) => {
+    const lim = snapshot?.traffic?.limit;
+    const level = lim?.alert_level;
+    if (level === "warn" || level === "exceeded") {
+      const scope = lim?.alert_scope || "month";
+      const d = lim?.daily ?? {};
+      const useDay = scope === "day";
+      setTrafficAlert({
+        level,
+        scope,
+        used: Number(useDay ? d.used_bytes : lim.used_bytes) || 0,
+        limit: Number(useDay ? d.limit_bytes : lim.limit_bytes) || 0,
+        percent: Number(useDay ? d.percent : lim.percent) || 0,
+        dayUsed: Number(d.used_bytes) || 0,
+        dayLimit: Number(d.limit_bytes) || 0,
+        disconnect:
+          scope === "day"
+            ? Boolean(d.disconnect_on_limit)
+            : scope === "both"
+              ? Boolean(d.disconnect_on_limit || lim.disconnect_on_limit)
+              : Boolean(lim.disconnect_on_limit),
+        autoDisconnected:
+          scope === "day"
+            ? Boolean(d.auto_disconnected)
+            : scope === "both"
+              ? Boolean(d.auto_disconnected || lim.auto_disconnected)
+              : Boolean(lim.auto_disconnected),
+      });
+    } else {
+      setTrafficAlert(null);
+      setDismissedAlertLevel(null);
+    }
+  }, []);
   const observeSnapshot = useCallback(
-    (snapshot) => signalCache.observe(snapshot),
-    [signalCache],
+    (snapshot) => {
+      signalCache.observe(snapshot);
+      updateTrafficAlert(snapshot);
+    },
+    [signalCache, updateTrafficAlert],
   );
   const guards = useRef(new Set()),
     pageRef = useRef(page),
@@ -826,6 +956,8 @@ function App() {
     setConnection(null);
     setDangerAccepted(false);
     setNetworkTarget(null);
+    setTrafficAlert(null);
+    setDismissedAlertLevel(null);
     if (message) notify(message, true);
   }
   async function connected(options = {}) {
@@ -834,6 +966,7 @@ function App() {
       api.request("/capabilities", options),
     ]);
     signalCache.attach(snapshot);
+    updateTrafficAlert(snapshot);
     const url = new URL("ui/", api.base).href,
       displayName = deviceProfiles().find((p) => p.url === url)?.name || "";
     saveDeviceProfile(
@@ -927,7 +1060,46 @@ function App() {
     setNetworkTarget,
     signalCache,
     observeSnapshot,
+    pinnedNav,
+    maxPinnedNav: MAX_SIDEBAR_PINS,
+    togglePinnedNav,
+    movePinnedNav,
+    reorderPinnedNav,
+    resetPinnedNav,
   };
+  const hasDevui = (connection?.capabilities?.controls ?? []).includes(
+    "devui.status",
+  );
+  const pageById = useMemo(
+    () => Object.fromEntries(pages.map((p) => [p.id, p])),
+    [],
+  );
+  const primaryNavItems = ["overview", "params", "bands", "sms"]
+    .map((id) => pageById[id])
+    .filter(Boolean);
+  const pinnedNavItems = pinnedNav
+    .filter((id) => id !== "devui" || hasDevui)
+    .map((id) => pageById[id])
+    .filter(Boolean);
+  const settingsNavItem = pageById.settings;
+  const renderNavLink = ({ id, label, icon: Icon }) => (
+    <NavLink
+      key={id}
+      component="button"
+      label={label}
+      active={page === id}
+      onClick={() => navigate(id)}
+      onMouseEnter={() => prefetchPage(id)}
+      onFocus={() => prefetchPage(id)}
+      leftSection={<Icon size={18} strokeWidth={1.7} />}
+      rightSection={page === id ? <ChevronRight size={13} /> : null}
+      variant="light"
+      className="nav-link"
+    />
+  );
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, [page]);
   const navigationContent = (
     <Stack className="navigation-content" h="100%" gap={20}>
       <ScrollArea className="navigation-links" type="auto" offsetScrollbars>
@@ -935,32 +1107,15 @@ function App() {
           <Text className="nav-caption" size="10px" lts={1.5} px={12} mb={6}>
             工作空间
           </Text>
-          {pages
-            .filter((x) =>
-              [
-                "overview",
-                "params",
-                "bands",
-                "sms",
-                "settings",
-                "signal",
-                "efs",
-                "nv",
-              ].includes(x.id),
-            )
-            .map(({ id, label, icon: Icon }) => (
-              <NavLink
-                key={id}
-                component="button"
-                label={label}
-                active={page === id}
-                onClick={() => navigate(id)}
-                leftSection={<Icon size={18} strokeWidth={1.7} />}
-                rightSection={page === id ? <ChevronRight size={13} /> : null}
-                variant="light"
-                className="nav-link"
-              />
-            ))}
+          {primaryNavItems.map(renderNavLink)}
+          {pinnedNavItems.length > 0 && (
+            <>
+              <Divider my={4} className="sidebar-nav-divider" />
+              {pinnedNavItems.map(renderNavLink)}
+            </>
+          )}
+          <Divider my={4} className="sidebar-nav-divider" />
+          {settingsNavItem && renderNavLink(settingsNavItem)}
         </Stack>
       </ScrollArea>
       <Box mt="auto">
@@ -1002,7 +1157,13 @@ function App() {
       {!connection ? (
         <Login api={api} onConnected={connected} />
       ) : (
-        <AppShell
+        <motion.div
+          key="workspace-view"
+          initial={reducedMotion ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <AppShell
           layout="alt"
           header={{ height: 65 }}
           navbar={{
@@ -1093,51 +1254,158 @@ function App() {
           </AppShell.Header>
           <AppShell.Main>
             <Container size={1450} className="main-container">
-              <Group justify="space-between" align="center" mb={25} gap="sm">
-                <Box>
-                  <Title
-                    order={1}
-                    fz={{ base: 25, sm: 27 }}
-                    fw={650}
-                    className="page-title"
+              {trafficAlert &&
+                page !== "traffic" &&
+                !(
+                  dismissedAlertLevel === trafficAlert.level ||
+                  (dismissedAlertLevel === "exceeded" &&
+                    trafficAlert.level === "warn")
+                ) && (
+                  <div
+                    role="alert"
+                    className={
+                      "traffic-alert-banner " +
+                      (trafficAlert.level === "exceeded"
+                        ? "is-exceeded"
+                        : "is-warn")
+                    }
                   >
-                    {item.label}
-                  </Title>
-                  <Text size="sm" c="dimmed" mt={7}>
-                    {item.caption}
-                  </Text>
-                </Box>
-                {page === "overview" && (
-                  <Button
-                    variant="default"
-                    size="xs"
-                    leftSection={<RefreshCw size={13} />}
-                    onClick={() => setRefreshTick((n) => n + 1)}
-                  >
-                    刷新状态
-                  </Button>
+                    <Group
+                      gap="sm"
+                      wrap="nowrap"
+                      align="center"
+                      style={{ flex: 1, minWidth: 0 }}
+                    >
+                      <ShieldAlert size={19} style={{ flexShrink: 0 }} />
+                      <Box style={{ minWidth: 0 }}>
+                        <Text size="sm" fw={650} lh={1.35}>
+                          {(() => {
+                            const subject =
+                              trafficAlert.scope === "day"
+                                ? "今日流量"
+                                : trafficAlert.scope === "both"
+                                  ? "今日与本月流量"
+                                  : "本月流量";
+                            if (trafficAlert.level === "exceeded") {
+                              return trafficAlert.autoDisconnected
+                                ? `${subject}已达限额，已自动断开移动数据`
+                                : `${subject}已超出设定限额`;
+                            }
+                            return `${subject}已达预警线（${trafficAlert.percent.toFixed(1)}%）`;
+                          })()}
+                        </Text>
+                        <Text size="xs" className="traffic-alert-sub" mt={2}>
+                          {trafficAlert.scope === "both"
+                            ? `今日 ${formatBytes(trafficAlert.dayUsed)} / ${formatBytes(trafficAlert.dayLimit)} · 本月 ${formatBytes(trafficAlert.used)} / ${formatBytes(trafficAlert.limit)}。`
+                            : `${trafficAlert.scope === "day" ? "今日" : "本月"}已用 ${formatBytes(trafficAlert.used)} / 限额 ${formatBytes(trafficAlert.limit)}（${trafficAlert.percent.toFixed(1)}%）。`}
+                          {trafficAlert.level === "exceeded"
+                            ? trafficAlert.autoDisconnected
+                              ? "可调高限额或前往蜂窝网络重新拨号。"
+                              : trafficAlert.disconnect
+                                ? "已开启达量自动断网，正在断开移动数据。"
+                                : "当前为仅提醒模式，未自动断网。"
+                            : trafficAlert.disconnect
+                              ? "已启用达量自动断网，满 100% 将自动断开移动数据。"
+                              : "当前为仅提醒模式。"}
+                        </Text>
+                      </Box>
+                    </Group>
+                    <Group gap="xs" wrap="nowrap" className="traffic-alert-actions">
+                      <Button
+                        size="compact-sm"
+                        radius="md"
+                        variant={
+                          trafficAlert.level === "exceeded"
+                            ? "white"
+                            : "light"
+                        }
+                        color={
+                          trafficAlert.level === "exceeded" ? "red" : "orange"
+                        }
+                        onClick={() => navigate("traffic")}
+                      >
+                        查看流量管理
+                      </Button>
+                      <ActionIcon
+                        size="sm"
+                        radius="md"
+                        variant="subtle"
+                        color={
+                          trafficAlert.level === "exceeded" ? "white" : "orange"
+                        }
+                        aria-label="关闭流量提醒"
+                        onClick={() =>
+                          setDismissedAlertLevel(trafficAlert.level)
+                        }
+                      >
+                        <X size={15} />
+                      </ActionIcon>
+                    </Group>
+                  </div>
                 )}
-              </Group>
-              <Suspense
-                fallback={
-                  <Stack>
-                    <Skeleton h={125} radius="lg" />
-                    <Skeleton h={300} radius="lg" />
-                  </Stack>
-                }
-              >
-                <AnimatePresence mode="wait" initial={false}>
-                  <motion.div
-                    key={page}
-                    initial={{ opacity: 0, y: 7 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -4 }}
-                    transition={{ duration: 0.16, ease: "easeOut" }}
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={page}
+                  className="page-stage"
+                  initial={reducedMotion ? false : { opacity: 0, y: 10 }}
+                  animate={{
+                    opacity: 1,
+                    y: 0,
+                    transition: {
+                      duration: reducedMotion ? 0 : 0.28,
+                      ease: [0.22, 1, 0.36, 1],
+                    },
+                  }}
+                  exit={
+                    reducedMotion
+                      ? undefined
+                      : {
+                          opacity: 0,
+                          y: -4,
+                          transition: {
+                            duration: 0.1,
+                            ease: [0.4, 0, 1, 1],
+                          },
+                        }
+                  }
+                >
+                  <Group justify="space-between" align="center" mb={25} gap="sm">
+                    <Box>
+                      <Title
+                        order={1}
+                        fz={{ base: 25, sm: 27 }}
+                        fw={650}
+                        className="page-title"
+                      >
+                        {item.label}
+                      </Title>
+                      <Text size="sm" c="dimmed" mt={7}>
+                        {item.caption}
+                      </Text>
+                    </Box>
+                    {page === "overview" && (
+                      <Button
+                        variant="default"
+                        size="xs"
+                        leftSection={<RefreshCw size={13} />}
+                        onClick={() => setRefreshTick((n) => n + 1)}
+                      >
+                        刷新状态
+                      </Button>
+                    )}
+                  </Group>
+                  <Suspense
+                    fallback={
+                      <Stack gap="md">
+                        <Skeleton h={125} radius="lg" />
+                        <Skeleton h={300} radius="lg" />
+                      </Stack>
+                    }
                   >
                     <PageContent page={page} />
-                  </motion.div>
-                </AnimatePresence>
-              </Suspense>
+                  </Suspense>
+                </motion.div>
+              </AnimatePresence>
               <Group
                 justify="space-between"
                 className="workspace-footer"
@@ -1153,6 +1421,7 @@ function App() {
             </Container>
           </AppShell.Main>
         </AppShell>
+        </motion.div>
       )}
       {connection && <OemReminder key={api.generation} />}
       {modal}

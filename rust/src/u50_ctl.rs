@@ -189,6 +189,7 @@ pub const CONTROLS: &[&str] = &[
     "device.poweroff",
     "cellular.connect",
     "cellular.disconnect",
+    "cellular.redial",
     "cellular.set",
     "network.set_mode",
     "sim.set_slot",
@@ -775,12 +776,14 @@ impl Ctl {
             .cloned()
         {
             if let Some(object) = clients.as_object_mut() {
-                object.insert("stale".into(), json!(true));
+                if !viewing {
+                    object.insert("stale".into(), json!(true));
+                }
                 object.remove("paused");
             }
             fresh.fields.insert("clients".into(), clients);
         }
-        if poll_clients && let Some(Value::Object(mut clients)) = self.clients_block().await {
+        if poll_clients && let Some(Value::Object(mut clients)) = self.clients_block(false).await {
             clients.insert("stale".into(), json!(false));
             let entry = fresh
                 .fields
@@ -1820,7 +1823,15 @@ impl Ctl {
                     "manual":profiles("manual"),"enabled":{"profileId":config["enabled_id"]},
                     "writable":config["writable"],"auth_modes":[0,1,2]})
             }),
-            "client.access" => self.clients_block().await.ok_or_else(||"OEM client list unavailable".into()),
+            "client.access" => match self.clients_block(true).await {
+                Some(block) => {
+                    if let Some(last) = self.last.lock().await.as_mut() {
+                        last.fields.insert("clients".into(), block.clone());
+                    }
+                    Ok(block)
+                }
+                None => Err("OEM client list unavailable".into()),
+            },
             _ => return Outcome::NotHandled,
         };
         outcome_from(result)
@@ -1971,6 +1982,11 @@ impl Ctl {
             "device.poweroff" => outcome_from(self.write("SHUTDOWN_DEVICE", &[]).await),
             "cellular.connect" => outcome_from(self.write("CONNECT_NETWORK", &[]).await),
             "cellular.disconnect" => outcome_from(self.write("DISCONNECT_NETWORK", &[]).await),
+            "cellular.redial" => {
+                let _ = self.write("DISCONNECT_NETWORK", &[]).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                outcome_from(self.write("CONNECT_NETWORK", &[]).await)
+            }
             "cellular.set" => self.cellular_set(params).await,
             "network.set_mode" => self.network_set_mode(params).await,
             "sim.set_slot" => self.sim_set_slot(params).await,
@@ -2662,16 +2678,31 @@ impl Ctl {
     }
 
     /// `clients` block from the firmware's own device lists and blacklist.
-    async fn clients_block(&self) -> Option<Value> {
+    /// Set `live_wifi` only for on-demand `client.access` requests so background
+    /// ticks never trigger QCA `wlan.ko` hostapd kernel busy-waits.
+    async fn clients_block(&self, live_wifi: bool) -> Option<Value> {
         let stations = self.stations().await.ok()?;
         let (_, blocked, _, _, _) = self.acl().await.ok()?;
         let wifi = stations.iter().filter(|s| !s.3).count();
         let lan = stations.len() - wifi;
         let list: Vec<Value> = stations
             .iter()
-            .map(|(mac, name, ip, _)| json!({"name":clean_hostname(name),"ip":ip,"mac":mac}))
+            .map(|(mac, name, ip, wired)| {
+                json!({
+                    "name": clean_hostname(name),
+                    "ip": ip,
+                    "mac": mac,
+                    "conn": if *wired { "usb" } else { "wifi" }
+                })
+            })
             .collect();
-        Some(json!({"total":stations.len(),"wifi":wifi,"lan":lan,"list":list,"blocked":blocked}))
+        let mut block = json!({"total":stations.len(),"wifi":wifi,"lan":lan,"list":list,"blocked":blocked});
+        if live_wifi {
+            crate::client_stats::enrich_clients_block(&mut block);
+        } else {
+            crate::client_stats::enrich_clients_block_cached(&mut block);
+        }
+        Some(block)
     }
 
     /// The OEM form always posts the whole data-limit block, so the untouched
@@ -2733,13 +2764,67 @@ impl Ctl {
     }
 
     async fn traffic_set_limit(&self, params: &Value) -> Outcome {
+        let daily_enabled = match crate::traffic_limit::parse_bool_param(params.get("daily_enabled")) {
+            Ok(v) => v,
+            Err(e) => return Outcome::Invalid(e.into()),
+        };
+        let daily_disconnect = match crate::traffic_limit::parse_bool_param(
+            params.get("daily_disconnect_on_limit"),
+        ) {
+            Ok(v) => v,
+            Err(e) => return Outcome::Invalid(e.into()),
+        };
+        let daily_ratio = match integer(params, "daily_ratio") {
+            Ok(None) => None,
+            Ok(Some(v)) if (1..=100).contains(&v) => Some(v as u8),
+            _ => return Outcome::Invalid("daily_ratio must be 1 through 100".into()),
+        };
+        let daily_limit_bytes = match params.get("daily_limit_bytes") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(v) if v <= 1_099_511_627_776_000 => Some(v),
+                _ => return Outcome::Invalid("invalid daily_limit_bytes".into()),
+            },
+            Some(Value::String(s)) if !s.trim().is_empty() => match s.trim().parse::<u64>() {
+                Ok(v) if v <= 1_099_511_627_776_000 => Some(v),
+                _ => return Outcome::Invalid("invalid daily_limit_bytes".into()),
+            },
+            _ => return Outcome::Invalid("invalid daily_limit_bytes".into()),
+        };
+        if daily_enabled == Some(true) && daily_limit_bytes == Some(0) {
+            return Outcome::Invalid("daily_limit_bytes must be positive when enabled".into());
+        }
+        let has_daily = daily_enabled.is_some()
+            || daily_limit_bytes.is_some()
+            || daily_ratio.is_some()
+            || daily_disconnect.is_some();
+
+        // Allow updating daily-only settings without triggering an OEM GoAhead write.
+        if params.get("enabled").is_none() && has_daily {
+            crate::traffic_limit::apply_update(crate::traffic_limit::PolicyUpdate {
+                daily_enabled,
+                daily_limit_bytes,
+                daily_warn_ratio: daily_ratio,
+                daily_disconnect_on_limit: daily_disconnect,
+                ..Default::default()
+            });
+            return Outcome::Ok(json!({"verified": true, "daily_updated": true}));
+        }
+
         let enabled = match integer(params, "enabled") {
             Ok(Some(v @ (0 | 1))) => v,
             _ => return Outcome::Invalid("enabled must be 0 or 1".into()),
         };
+        let disconnect_on_limit = match crate::traffic_limit::parse_bool_param(
+            params.get("disconnect_on_limit"),
+        ) {
+            Ok(v) => v,
+            Err(e) => return Outcome::Invalid(e.into()),
+        };
         let mut unit = "data";
         let mut size = String::new();
         let mut ratio = String::new();
+        let mut ratio_u8: Option<u8> = None;
         if enabled == 1 {
             unit = match integer(params, "type") {
                 Ok(Some(1)) => "data",
@@ -2760,15 +2845,27 @@ impl Ctl {
                     _ => return Outcome::Invalid("value must be a positive number".into()),
                 },
             };
-            ratio = match integer(params, "ratio") {
-                Ok(Some(v)) if (0..=100).contains(&v) => v.to_string(),
-                Ok(None) => "80".into(),
+            let r = match integer(params, "ratio") {
+                Ok(Some(v)) if (0..=100).contains(&v) => v as u8,
+                Ok(None) => 80,
                 _ => return Outcome::Invalid("ratio must be 0 through 100".into()),
             };
+            ratio = r.to_string();
+            ratio_u8 = Some(r);
         }
+        let effective_disconnect =
+            disconnect_on_limit.unwrap_or_else(crate::traffic_limit::current_disconnect_on_limit);
         let result = self
             .data_limit_write(|form| {
                 form.insert("data_volume_limit_switch".into(), enabled.to_string());
+                form.insert(
+                    "flux_limited_disconnect".into(),
+                    if enabled == 1 && effective_disconnect {
+                        "on".into()
+                    } else {
+                        "off".into()
+                    },
+                );
                 if enabled == 1 {
                     form.insert("data_volume_limit_unit".into(), unit.into());
                     form.insert("data_volume_limit_size".into(), size.clone());
@@ -2778,6 +2875,15 @@ impl Ctl {
             .await;
         match result {
             Ok(after) => {
+                crate::traffic_limit::apply_update(crate::traffic_limit::PolicyUpdate {
+                    monthly_touched: true,
+                    disconnect_on_limit,
+                    warn_ratio: ratio_u8,
+                    daily_enabled,
+                    daily_limit_bytes,
+                    daily_warn_ratio: daily_ratio,
+                    daily_disconnect_on_limit: daily_disconnect,
+                });
                 let on = after
                     .get("data_volume_limit_switch")
                     .and_then(Value::as_str)
@@ -2786,7 +2892,11 @@ impl Ctl {
                     && (enabled == 0
                         || after.get("data_volume_limit_size").and_then(Value::as_str)
                             == Some(size.as_str()));
-                Outcome::Ok(json!({"enabled":enabled,"verified":verified}))
+                Outcome::Ok(json!({
+                    "enabled": enabled,
+                    "disconnect_on_limit": effective_disconnect,
+                    "verified": verified
+                }))
             }
             Err(error) => Outcome::Failed(error),
         }

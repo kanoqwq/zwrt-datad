@@ -340,6 +340,52 @@ test("forward changes preserve secrets and do not reset unrelated power baseline
     forwardPatch({ ...c, webhook_url: "http://example.com" }, c),
   );
   assert.throws(() => forwardPatch(c, c, { clearSmtp: true }));
+  const wecomPatch = forwardPatch(
+    {
+      ...c,
+      method: "wecom",
+      wecom_webhook:
+        " https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc-123 ",
+      wecom_forward_device_info: true,
+    },
+    c,
+  );
+  assert.equal(
+    wecomPatch.wecom_webhook,
+    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc-123",
+  );
+  assert.equal(wecomPatch.wecom_forward_device_info, true);
+  assert.throws(() =>
+    forwardPatch(
+      {
+        ...c,
+        method: "wecom",
+        wecom_webhook: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send",
+      },
+      c,
+    ),
+  );
+  const tplPatch = forwardPatch(
+    {
+      ...c,
+      method: "webhook",
+      webhook_url: "https://example.com/hook",
+      webhook_body_template: '{"msg":"{{from}}: {{text}}"}',
+    },
+    c,
+  );
+  assert.equal(tplPatch.webhook_body_template, '{"msg":"{{from}}: {{text}}"}');
+  assert.throws(() =>
+    forwardPatch(
+      {
+        ...c,
+        method: "webhook",
+        webhook_url: "https://example.com/hook",
+        webhook_body_template: "{bad json",
+      },
+      c,
+    ),
+  );
 });
 test("NMS enrollment sanitizes errors and never submits terminal permissions", () => {
   const raw = {

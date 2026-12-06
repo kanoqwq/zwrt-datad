@@ -1,5 +1,20 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark"><title>datad · 高级管理控制台</title></head>
-<body><div id="root"></div><script type="module" src="./src/main.jsx"></script></body>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>datad · 高级管理控制台</title>
+<style>
+html,body{margin:0;padding:0;min-height:100%;background:#f6f8fb;color:#202b3f}
+@media(prefers-color-scheme:dark){html:not([data-mantine-color-scheme="light"]),html:not([data-mantine-color-scheme="light"]) body{background:#12161e;color:#e3e9f3}}
+html[data-mantine-color-scheme="dark"],html[data-mantine-color-scheme="dark"] body{background:#12161e;color:#e3e9f3}
+html[data-mantine-color-scheme="light"],html[data-mantine-color-scheme="light"] body{background:#f6f8fb;color:#202b3f}
+.boot-splash{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+.boot-ring{width:28px;height:28px;border-radius:50%;border:2.5px solid rgba(140,150,166,.22);border-top-color:#228be6;animation:boot-spin .75s linear infinite}
+@keyframes boot-spin{to{transform:rotate(360deg)}}
+</style>
+<script>(function(){try{var s=localStorage.getItem("mantine-color-scheme-value")||"auto";var d=s==="dark"||(s!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.setAttribute("data-mantine-color-scheme",d?"dark":"light")}catch(e){}})()</script>
+</head>
+<body><div id="root"><div class="boot-splash" aria-hidden="true"><div class="boot-ring"></div></div></div><script type="module" src="./src/main.jsx"></script></body>
 </html>
