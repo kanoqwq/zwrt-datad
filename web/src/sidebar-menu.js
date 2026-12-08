@@ -8,6 +8,7 @@ export const PINNABLE_PAGE_IDS = new Set([
   "cellular",
   "apn",
   "lan",
+  "adblock",
   "traffic",
   "usage",
   "device",

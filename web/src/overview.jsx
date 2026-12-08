@@ -648,13 +648,12 @@ function SmoothTrendChart({ points, speed }) {
 
       {hovered && hoverX != null && (
         <Box
+          className="chart-hover-tooltip"
           style={{
             position: "absolute",
             top: speed ? 24 : 6,
             left: Math.min(Math.max(PAD_L, hoverX + 10), Math.max(PAD_L, W - 158)),
             pointerEvents: "none",
-            background: "var(--paper)",
-            border: "1px solid var(--stroke)",
             borderRadius: 8,
             padding: "5px 9px",
             boxShadow: "0 4px 14px rgba(0,0,0,0.18)",

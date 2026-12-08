@@ -1,4 +1,5 @@
 mod activity;
+mod adblock;
 mod auth;
 mod battery_history;
 mod charge_control;

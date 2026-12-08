@@ -406,7 +406,8 @@ export function ShellPage() {
         fontSize: 13,
         scrollback: 300,
         convertEol: false,
-        theme: { background: "#151c2b", foreground: "#dce5f5" },
+        allowTransparency: true,
+        theme: { background: "rgba(0, 0, 0, 0)", foreground: "#dce5f5" },
       }),
       fit = new FitAddon();
     term.loadAddon(fit);
@@ -585,7 +586,6 @@ export function ShellPage() {
             padding: 12,
             borderRadius: 10,
             overflow: "hidden",
-            background: "#151c2b",
           }}
         />
       </Stack>

@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import {
   ActionIcon,
   Alert,
@@ -44,6 +45,17 @@ import {
 } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
 import { GithubCard } from "./github-card.jsx";
+import { PageSkeleton } from "./forms.jsx";
+import {
+  DEFAULT_THEME_PREFS,
+  ThemeBackdrop,
+  ThemeStudioButton,
+  ThemeStudioDrawer,
+  applyThemePrefsToDom,
+  generateBrandScale,
+  loadThemePrefs,
+  saveThemePrefs,
+} from "./theme-studio.jsx";
 import { ToastHost } from "./toast.jsx";
 import { toast } from "../toasts.js";
 import {
@@ -75,6 +87,7 @@ import {
   RefreshCw,
   Shield,
   ShieldAlert,
+  ShieldBan,
   Sun,
   Terminal,
   Users,
@@ -128,6 +141,7 @@ const loadForward = () => import("./forward-page.jsx");
 const loadNms = () => import("./nms-page.jsx");
 const loadDevui = () => import("./devui-page.jsx");
 const loadBattery = () => import("./battery-page.jsx");
+const loadAdblock = () => import("./adblock-page.jsx");
 const loadTools = () => import("./device-tools.jsx");
 const pagePrefetchers = {
   overview: loadOverview,
@@ -154,6 +168,7 @@ const pagePrefetchers = {
   nms: loadNms,
   devui: loadDevui,
   battery: loadBattery,
+  adblock: loadAdblock,
   shell: loadTools,
   ota: loadTools,
   oem: loadTools,
@@ -199,6 +214,7 @@ const ForwardPage = lazyExport(loadForward, "ForwardPage");
 const NmsPage = lazyExport(loadNms, "NmsPage");
 const DevuiPage = lazyExport(loadDevui, "DevuiPage");
 const BatteryPage = lazyExport(loadBattery, "BatteryPage");
+const AdblockPage = lazyExport(loadAdblock, "AdblockPage");
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem"].map((name) => [
     name.toLowerCase(),
@@ -261,6 +277,7 @@ const pages = [
     ["clients", "已连设备", Users],
     ["cellular", "蜂窝网络", Radio],
     ["lan", "LAN 设置", Cable],
+    ["adblock", "DNS 广告过滤", ShieldBan],
     ["traffic", "流量管理", ChartNoAxesCombined],
     ["usage", "历史流量统计", History],
     ["device", "设备信息", Info],
@@ -296,6 +313,7 @@ function PageContent({ page }) {
     nms: NmsPage,
     devui: DevuiPage,
     battery: BatteryPage,
+    adblock: AdblockPage,
     ...settingsPages,
     ...automationPages,
     ...toolsPages,
@@ -466,13 +484,52 @@ function ThemeToggle({ compact = false }) {
     ? "当前：夜间模式（点击切换白天）"
     : "当前：白天模式（点击切换夜间）";
 
+  function handleToggle(e) {
+    const next = isDark ? "light" : "dark";
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (typeof document === "undefined" || !document.startViewTransition || reduced) {
+      setColorScheme(next);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const hasPointer = e.clientX > 0 || e.clientY > 0;
+    const x = hasPointer ? e.clientX : rect.left + rect.width / 2;
+    const y = hasPointer ? e.clientY : rect.top + rect.height / 2;
+    const endRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y),
+    );
+    const transition = document.startViewTransition(() => {
+      flushSync(() => setColorScheme(next));
+    });
+    transition.ready
+      .then(() => {
+        document.documentElement.animate(
+          {
+            clipPath: [
+              `circle(0px at ${x}px ${y}px)`,
+              `circle(${endRadius}px at ${x}px ${y}px)`,
+            ],
+          },
+          {
+            duration: 460,
+            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            pseudoElement: "::view-transition-new(root)",
+          },
+        );
+      })
+      .catch(() => {});
+  }
+
   return (
     <Tooltip label={label}>
       <UnstyledButton
         type="button"
         aria-label={label}
         aria-pressed={isDark}
-        onClick={() => setColorScheme(isDark ? "light" : "dark")}
+        onClick={handleToggle}
         style={{
           display: "inline-flex",
           alignItems: "center",
@@ -521,7 +578,7 @@ function ThemeToggle({ compact = false }) {
     </Tooltip>
   );
 }
-function Login({ api, onConnected }) {
+function Login({ api, onConnected, themePrefs, onOpenTheme }) {
   const preferences = useMemo(() => createLoginPreferences(api.base), [api]);
   const [saved] = useState(() => preferences.read());
   const [user, setUser] = useState(saved?.user ?? "admin"),
@@ -656,6 +713,9 @@ function Login({ api, onConnected }) {
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
+          transformTemplate={({ y }, generated) =>
+            !y || y === 0 || y === "0px" ? "none" : generated
+          }
           transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
           className="login-container"
         >
@@ -667,7 +727,14 @@ function Login({ api, onConnected }) {
               <Text size="xs" c="dimmed" visibleFrom="md">
                 欢迎使用 datad
               </Text>
-              <ThemeToggle />
+              <Group gap={8} wrap="nowrap">
+                <ThemeStudioButton
+                  prefs={themePrefs}
+                  online
+                  onClick={onOpenTheme}
+                />
+                <ThemeToggle />
+              </Group>
             </Group>
             <Box>
               <Title order={2} fw={600} fz={27}>
@@ -771,43 +838,54 @@ function Login({ api, onConnected }) {
                 )}
               </Stack>
             </form>
-            <UnstyledButton
-              disabled={busy}
-              onClick={() => setAdvanced(!advanced)}
-            >
-              <Group gap={5}>
-                <Text size="xs" c="dimmed">
-                  {advanced ? "收起服务 Token 登录" : "使用服务 Token 登录"}
-                </Text>
-                <ChevronRight size={12} />
-              </Group>
-            </UnstyledButton>
-            <AnimatePresence>
-              {advanced && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: "auto", opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  className="panel-body"
-                >
-                  <Stack gap="sm">
-                    <PasswordInput
-                      label="服务 Token"
-                      autoComplete="off"
-                      value={token}
-                      onChange={(e) => setToken(e.target.value)}
-                    />
-                    <Button
-                      variant="light"
-                      loading={busy}
-                      onClick={() => void submit(null, true)}
-                    >
-                      连接
-                    </Button>
-                  </Stack>
-                </motion.div>
-              )}
-            </AnimatePresence>
+            <Box>
+              <UnstyledButton
+                disabled={busy}
+                onClick={() => setAdvanced(!advanced)}
+              >
+                <Group gap={5}>
+                  <Text size="xs" c="dimmed">
+                    {advanced ? "收起服务 Token 登录" : "使用服务 Token 登录"}
+                  </Text>
+                  <ChevronRight
+                    size={12}
+                    style={{
+                      color: "var(--subtle)",
+                      transform: advanced ? "rotate(90deg)" : "rotate(0deg)",
+                      transition: "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
+                    }}
+                  />
+                </Group>
+              </UnstyledButton>
+              <AnimatePresence initial={false}>
+                {advanced && (
+                  <motion.div
+                    key="token-panel"
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: "auto", opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                    className="panel-body"
+                  >
+                    <Stack gap="sm" pt={12}>
+                      <PasswordInput
+                        label="服务 Token"
+                        autoComplete="off"
+                        value={token}
+                        onChange={(e) => setToken(e.target.value)}
+                      />
+                      <Button
+                        variant="light"
+                        loading={busy}
+                        onClick={() => void submit(null, true)}
+                      >
+                        连接
+                      </Button>
+                    </Stack>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </Box>
             <GithubCard />
           </Stack>
         </motion.div>
@@ -815,7 +893,7 @@ function Login({ api, onConnected }) {
     </div>
   );
 }
-function App() {
+function App({ themePrefs, onOpenTheme }) {
   const [connection, setConnection] = useState(null),
     [page, setPage] = useState(
       pages.find((x) => x.id === location.hash.slice(1))?.id ?? "overview",
@@ -1155,7 +1233,12 @@ function App() {
   return (
     <Services.Provider value={context}>
       {!connection ? (
-        <Login api={api} onConnected={connected} />
+        <Login
+          api={api}
+          onConnected={connected}
+          themePrefs={themePrefs}
+          onOpenTheme={onOpenTheme}
+        />
       ) : (
         <motion.div
           key="workspace-view"
@@ -1228,15 +1311,12 @@ function App() {
                   </Text>
                 </Breadcrumbs>
               </Group>
-              <Group gap={14}>
-                <Group gap={6} visibleFrom="xs">
-                  <span
-                    className={"status-dot " + (!online ? "offline" : "")}
-                  />
-                  <Text fz={11} c="dimmed">
-                    {online ? "设备已连接" : "连接中断"}
-                  </Text>
-                </Group>
+              <Group gap={10} wrap="nowrap">
+                <ThemeStudioButton
+                  prefs={themePrefs}
+                  online={online}
+                  onClick={onOpenTheme}
+                />
                 <div className="header-divider" />
                 <ThemeToggle compact />
                 <Tooltip label="退出登录">
@@ -1356,6 +1436,9 @@ function App() {
                       ease: [0.22, 1, 0.36, 1],
                     },
                   }}
+                  transformTemplate={({ y }, generated) =>
+                    !y || y === 0 || y === "0px" ? "none" : generated
+                  }
                   exit={
                     reducedMotion
                       ? undefined
@@ -1394,14 +1477,7 @@ function App() {
                       </Button>
                     )}
                   </Group>
-                  <Suspense
-                    fallback={
-                      <Stack gap="md">
-                        <Skeleton h={125} radius="lg" />
-                        <Skeleton h={300} radius="lg" />
-                      </Stack>
-                    }
-                  >
+                  <Suspense fallback={<PageSkeleton />}>
                     <PageContent page={page} />
                   </Suspense>
                 </motion.div>
@@ -1558,50 +1634,102 @@ function ModalScrollArea(props) {
     />
   );
 }
-const theme = createTheme({
-  primaryColor: "blue",
-  primaryShade: 6,
-  colors: {
-    dark: [
-      "#dce4ef",
-      "#b6c2d3",
-      "#929fb3",
-      "#75869d",
-      "#435168",
-      "#344157",
-      "#273346",
-      "#202a39",
-      "#192230",
-      "#111821",
-    ],
-  },
-  defaultRadius: "md",
-  fontFamily:
-    '"Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif',
-  fontSizes: { xs: "11px", sm: "13px", md: "14px", lg: "16px", xl: "19px" },
-  radius: { xs: "5px", sm: "7px", md: "10px", lg: "15px", xl: "22px" },
-  headings: {
+const BASE_DARK_SCALE = [
+  "#dce4ef",
+  "#b6c2d3",
+  "#929fb3",
+  "#75869d",
+  "#435168",
+  "#344157",
+  "#273346",
+  "#202a39",
+  "#192230",
+  "#111821",
+];
+
+function buildMantineTheme(prefs) {
+  return createTheme({
+    primaryColor: "brand",
+    primaryShade: 6,
+    colors: {
+      dark: BASE_DARK_SCALE,
+      brand: generateBrandScale(prefs.accent),
+    },
+    defaultRadius: prefs.radius || "md",
     fontFamily:
-      '"Segoe UI", "Microsoft YaHei", "PingFang SC", Arial, sans-serif',
-    fontWeight: "600",
-  },
-  components: {
-    Button: Button.extend({ defaultProps: { radius: "md", fw: 500 } }),
-    Card: Card.extend({ defaultProps: { radius: "lg" } }),
-    Modal: Modal.extend({
-      defaultProps: { padding: "lg", scrollAreaComponent: ModalScrollArea },
-    }),
-    TextInput: TextInput.extend({ defaultProps: { radius: "md" } }),
-  },
-});
-createRoot(document.getElementById("root")).render(
-  <MantineProvider theme={theme} defaultColorScheme="auto">
-    <MotionConfig
-      reducedMotion="user"
-      transition={{ type: "spring", stiffness: 380, damping: 32 }}
-    >
+      '"Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif',
+    fontSizes: { xs: "11px", sm: "13px", md: "14px", lg: "16px", xl: "19px" },
+    radius: { xs: "5px", sm: "7px", md: "10px", lg: "15px", xl: "22px" },
+    headings: {
+      fontFamily:
+        '"Segoe UI", "Microsoft YaHei", "PingFang SC", Arial, sans-serif',
+      fontWeight: "600",
+    },
+    components: {
+      Button: Button.extend({ defaultProps: { fw: 500 } }),
+      Card: Card.extend({ defaultProps: { radius: "lg" } }),
+      Modal: Modal.extend({
+        defaultProps: { padding: "lg", scrollAreaComponent: ModalScrollArea },
+      }),
+    },
+  });
+}
+
+function ThemedShell({ prefs, onChangePrefs, onResetPrefs }) {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const computed = useComputedColorScheme("light", {
+    getInitialValueInEffect: true,
+  });
+  const isDark = computed === "dark";
+
+  return (
+    <>
+      <ThemeBackdrop prefs={prefs} isDark={isDark} />
       <ToastHost />
-      <App />
-    </MotionConfig>
-  </MantineProvider>,
-);
+      <App themePrefs={prefs} onOpenTheme={() => setDrawerOpen(true)} />
+      <ThemeStudioDrawer
+        opened={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        prefs={prefs}
+        onChange={onChangePrefs}
+        onReset={onResetPrefs}
+        isDark={isDark}
+      />
+    </>
+  );
+}
+
+function Root() {
+  const [prefs, setPrefs] = useState(() => {
+    const initial = loadThemePrefs();
+    applyThemePrefsToDom(initial);
+    return initial;
+  });
+
+  useEffect(() => {
+    applyThemePrefsToDom(prefs);
+    saveThemePrefs(prefs);
+  }, [prefs]);
+
+  const mantineTheme = useMemo(
+    () => buildMantineTheme(prefs),
+    [prefs.accent, prefs.radius],
+  );
+
+  return (
+    <MantineProvider theme={mantineTheme} defaultColorScheme="auto">
+      <MotionConfig
+        reducedMotion="user"
+        transition={{ type: "spring", stiffness: 380, damping: 32 }}
+      >
+        <ThemedShell
+          prefs={prefs}
+          onChangePrefs={setPrefs}
+          onResetPrefs={() => setPrefs({ ...DEFAULT_THEME_PREFS })}
+        />
+      </MotionConfig>
+    </MantineProvider>
+  );
+}
+
+createRoot(document.getElementById("root")).render(<Root />);

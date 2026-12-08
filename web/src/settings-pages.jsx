@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ActionIcon,
   Alert,
@@ -20,7 +20,6 @@ import {
 } from "@mantine/core";
 import { BarChart } from "@mantine/charts";
 import { useMediaQuery } from "@mantine/hooks";
-import { Reorder, useDragControls } from "motion/react";
 import {
   Activity,
   ArrowRight,
@@ -47,6 +46,7 @@ import {
   RotateCcw,
   Settings,
   Shield,
+  ShieldBan,
   Terminal,
   Users,
   Wifi,
@@ -87,6 +87,7 @@ export const SETTINGS_GROUPS = [
       ["cellular", "蜂窝网络", Radio],
       ["apn", "APN 管理", Network],
       ["lan", "LAN / DHCP / MTU", Cable],
+      ["adblock", "DNS 广告过滤", ShieldBan],
       ["traffic", "流量管理", ChartNoAxesCombined],
       ["usage", "历史流量统计", History],
     ],
@@ -126,42 +127,39 @@ function PinnedNavRow({
   item,
   index,
   total,
-  horizontal,
-  constraintsRef,
+  singleCol,
+  dragging,
+  dragOffset,
+  onDragStart,
   onNavigate,
   onMove,
   onRemove,
 }) {
-  const controls = useDragControls();
   const { id, label, Icon } = item;
-  const PrevIcon = horizontal ? ChevronLeft : ChevronUp;
-  const NextIcon = horizontal ? ChevronRight : ChevronDown;
-  const prevTip = horizontal ? "左移" : "上移";
-  const nextTip = horizontal ? "右移" : "下移";
+  const PrevIcon = singleCol ? ChevronUp : ChevronLeft;
+  const NextIcon = singleCol ? ChevronDown : ChevronRight;
+  const prevTip = singleCol ? "上移" : "前移";
+  const nextTip = singleCol ? "下移" : "后移";
   return (
-    <Reorder.Item
-      value={id}
-      dragListener={false}
-      dragControls={controls}
-      dragConstraints={constraintsRef}
-      dragElastic={0.08}
-      whileDrag={{
-        zIndex: 10,
-        boxShadow: "0 10px 26px rgba(0, 0, 0, 0.32)",
-      }}
-      transition={{ duration: 0.16 }}
-      className={"pin-row" + (horizontal ? " pin-row-x" : "")}
+    <li
+      data-pin-id={id}
+      className={"pin-row" + (dragging ? " is-dragging" : "")}
+      style={
+        dragging
+          ? {
+              zIndex: 20,
+              transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0) scale(1.02)`,
+            }
+          : undefined
+      }
     >
       <div
         className="pin-row-handle"
         role="button"
         tabIndex={0}
         aria-label={`按住拖动排序：${label}`}
-        title={horizontal ? "按住左右拖动排序" : "按住上下拖动排序"}
-        onPointerDown={(e) => {
-          e.preventDefault();
-          controls.start(e);
-        }}
+        title="按住拖动排序（支持跨行与触屏）"
+        onPointerDown={(e) => onDragStart(e, id)}
       >
         <GripVertical size={15} />
       </div>
@@ -171,7 +169,7 @@ function PinnedNavRow({
         className="pin-row-main"
         onClick={() => onNavigate(id)}
       >
-        <Icon size={15} />
+        <Icon size={15} style={{ flexShrink: 0 }} />
         <Text size="xs" fw={500} truncate>
           {label}
         </Text>
@@ -213,7 +211,7 @@ function PinnedNavRow({
           </ActionIcon>
         </Tooltip>
       </Group>
-    </Reorder.Item>
+    </li>
   );
 }
 
@@ -229,8 +227,14 @@ export function SettingsPage() {
     reorderPinnedNav,
     resetPinnedNav,
   } = useServices();
-  const isWide = useMediaQuery("(min-width: 62em)");
+  const isNarrow = useMediaQuery("(max-width: 34em)");
   const pinListRef = useRef(null);
+  const dragRef = useRef(null);
+  const prevSlotsRef = useRef(new Map());
+  const visibleIdsRef = useRef([]);
+  const reorderRef = useRef(reorderPinnedNav);
+  reorderRef.current = reorderPinnedNav;
+  const [dragState, setDragState] = useState({ id: null, x: 0, y: 0 });
   const hasDevui = (connection?.capabilities?.controls ?? []).includes(
     "devui.status",
   );
@@ -240,7 +244,223 @@ export function SettingsPage() {
     .map((id) => SETTINGS_ITEM_BY_ID[id])
     .filter(Boolean);
   const visibleIds = visiblePinned.map((x) => x.id);
+  const visibleKey = visibleIds.join(",");
+  visibleIdsRef.current = visibleIds;
   const full = pinnedNav.length >= maxPinnedNav;
+
+  // Smooth FLIP compositor animation on sibling cards whenever order changes (drag, arrows, reset)
+  useLayoutEffect(() => {
+    const listEl = pinListRef.current;
+    if (!listEl) {
+      prevSlotsRef.current.clear();
+      return;
+    }
+    const prev = prevSlotsRef.current;
+    const next = new Map();
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    const activeDrag = dragRef.current;
+    const gridRect = activeDrag ? listEl.getBoundingClientRect() : null;
+
+    for (const el of listEl.querySelectorAll("[data-pin-id]")) {
+      const id = el.getAttribute("data-pin-id");
+      if (!id) continue;
+      const curLeft = el.offsetLeft;
+      const curTop = el.offsetTop;
+      next.set(id, { left: curLeft, top: curTop });
+
+      if (activeDrag && id === activeDrag.id && gridRect) {
+        const dx = Math.round(activeDrag.targetLeft - (gridRect.left + curLeft));
+        const dy = Math.round(activeDrag.targetTop - (gridRect.top + curTop));
+        activeDrag.lastDx = dx;
+        activeDrag.lastDy = dy;
+        setDragState({ id, x: dx, y: dy });
+        continue;
+      }
+
+      const old = prev.get(id);
+      if (!reduceMotion && old && typeof el.animate === "function") {
+        const dx = old.left - curLeft;
+        const dy = old.top - curTop;
+        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+          el.animate(
+            [
+              { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+              { transform: "translate3d(0, 0, 0)" },
+            ],
+            { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          );
+        }
+      }
+    }
+    prevSlotsRef.current = next;
+  }, [visibleKey]);
+
+  function stopDrag() {
+    const cur = dragRef.current;
+    if (!cur) return;
+    cur.cleanup?.();
+    const { id, lastDx, lastDy } = cur;
+    dragRef.current = null;
+    setDragState({ id: null, x: 0, y: 0 });
+    const listEl = pinListRef.current;
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (
+      !reduceMotion &&
+      listEl &&
+      (Math.abs(lastDx) > 1 || Math.abs(lastDy) > 1)
+    ) {
+      const el = listEl.querySelector(`[data-pin-id="${CSS.escape(id)}"]`);
+      if (el && typeof el.animate === "function") {
+        el.animate(
+          [
+            {
+              transform: `translate3d(${lastDx}px, ${lastDy}px, 0) scale(1.02)`,
+            },
+            { transform: "translate3d(0, 0, 0) scale(1)" },
+          ],
+          { duration: 210, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+      }
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      dragRef.current?.cleanup?.();
+      dragRef.current = null;
+    };
+  }, []);
+
+  function handleDragStart(e, id) {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    stopDrag();
+
+    const container = pinListRef.current;
+    const card = e.currentTarget.closest("[data-pin-id]");
+    if (!container || !card) return;
+    const cardRect = card.getBoundingClientRect();
+
+    // Snapshot latest layout slots right before drag starts (in case viewport resized)
+    const slots = new Map();
+    for (const el of container.querySelectorAll("[data-pin-id]")) {
+      const pid = el.getAttribute("data-pin-id");
+      if (pid) slots.set(pid, { left: el.offsetLeft, top: el.offsetTop });
+    }
+    prevSlotsRef.current = slots;
+
+    const state = {
+      id,
+      pointerId: e.pointerId,
+      grabOffsetX: e.clientX - cardRect.left,
+      grabOffsetY: e.clientY - cardRect.top,
+      cardWidth: cardRect.width,
+      cardHeight: cardRect.height,
+      targetLeft: cardRect.left,
+      targetTop: cardRect.top,
+      lastDx: 0,
+      lastDy: 0,
+      lastSwapAt: 0,
+      cleanup: null,
+    };
+
+    const onMove = (ev) => {
+      const cur = dragRef.current;
+      if (!cur || cur.pointerId !== ev.pointerId) return;
+      // Failsafe: if left mouse button was released outside viewport, never stick to cursor
+      if (ev.pointerType === "mouse" && (ev.buttons & 1) === 0) {
+        stopDrag();
+        return;
+      }
+      const listEl = pinListRef.current;
+      if (!listEl) {
+        stopDrag();
+        return;
+      }
+      const gridRect = listEl.getBoundingClientRect();
+      const pad = 8;
+      const minLeft = gridRect.left - pad;
+      const maxLeft = Math.max(minLeft, gridRect.right - cur.cardWidth + pad);
+      const minTop = gridRect.top - pad;
+      const maxTop = Math.max(minTop, gridRect.bottom - cur.cardHeight + pad);
+      const targetLeft = Math.max(
+        minLeft,
+        Math.min(maxLeft, ev.clientX - cur.grabOffsetX),
+      );
+      const targetTop = Math.max(
+        minTop,
+        Math.min(maxTop, ev.clientY - cur.grabOffsetY),
+      );
+      cur.targetLeft = targetLeft;
+      cur.targetTop = targetTop;
+
+      const centerX = targetLeft + cur.cardWidth / 2;
+      const centerY = targetTop + cur.cardHeight / 2;
+      const now = performance.now();
+      if (now - cur.lastSwapAt > 110) {
+        const nodes = listEl.querySelectorAll("[data-pin-id]");
+        for (const el of nodes) {
+          const targetId = el.getAttribute("data-pin-id");
+          if (!targetId || targetId === cur.id) continue;
+          const slotLeft = gridRect.left + el.offsetLeft;
+          const slotTop = gridRect.top + el.offsetTop;
+          const slotRight = slotLeft + el.offsetWidth;
+          const slotBottom = slotTop + el.offsetHeight;
+          if (
+            centerX >= slotLeft &&
+            centerX <= slotRight &&
+            centerY >= slotTop &&
+            centerY <= slotBottom
+          ) {
+            const ids = visibleIdsRef.current;
+            const from = ids.indexOf(cur.id);
+            const to = ids.indexOf(targetId);
+            if (from >= 0 && to >= 0 && from !== to) {
+              const next = [...ids];
+              const [moved] = next.splice(from, 1);
+              next.splice(to, 0, moved);
+              cur.lastSwapAt = now;
+              visibleIdsRef.current = next;
+              reorderRef.current?.(next);
+            }
+            break;
+          }
+        }
+      }
+
+      const activeCard = listEl.querySelector(
+        `[data-pin-id="${CSS.escape(cur.id)}"]`,
+      );
+      if (!activeCard) return;
+      const dx = Math.round(targetLeft - (gridRect.left + activeCard.offsetLeft));
+      const dy = Math.round(targetTop - (gridRect.top + activeCard.offsetTop));
+      cur.lastDx = dx;
+      cur.lastDy = dy;
+      setDragState({ id: cur.id, x: dx, y: dy });
+    };
+
+    const onEnd = (ev) => {
+      if (ev.pointerId != null && ev.pointerId !== state.pointerId) return;
+      stopDrag();
+    };
+
+    window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", stopDrag);
+    state.cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", stopDrag);
+    };
+    dragRef.current = state;
+    setDragState({ id, x: 0, y: 0 });
+  }
 
   function handleTogglePin(e, id, label) {
     e.stopPropagation();
@@ -277,7 +497,7 @@ export function SettingsPage() {
           <Group gap={6} wrap="nowrap">
             <Badge
               variant="light"
-              color={full ? "blue" : "gray"}
+              color={full ? "brand" : "gray"}
               size="sm"
             >
               {visiblePinned.length} / {maxPinnedNav}
@@ -299,36 +519,30 @@ export function SettingsPage() {
       >
         <Text size="xs" c="dimmed" mb="sm">
           可从下方任意设置项中挑选最多 {maxPinnedNav}{" "}
-          个固定到左侧菜单，按住手柄可{isWide ? "左右" : "上下"}
-          拖拽排序（支持触屏与鼠标），也可用箭头调整；「设置」始终在菜单最底部。
+          个固定到左侧菜单，按住手柄可任意拖拽排序（自适应列数，支持跨行与触屏），也可用箭头微调；「设置」始终在菜单最底部。
         </Text>
         {visiblePinned.length === 0 ? (
           <Text size="xs" c="dimmed" py={6}>
             暂未固定快捷项，点击下方任意功能右侧的图钉按钮即可加入左侧菜单。
           </Text>
         ) : (
-          <Reorder.Group
-            ref={pinListRef}
-            key={isWide ? "x" : "y"}
-            axis={isWide ? "x" : "y"}
-            values={visibleIds}
-            onReorder={(nextIds) => reorderPinnedNav?.(nextIds)}
-            className={"pin-list" + (isWide ? " pin-list-x" : "")}
-          >
+          <ul ref={pinListRef} className="pin-list-grid">
             {visiblePinned.map((item, idx) => (
               <PinnedNavRow
                 key={item.id}
                 item={item}
                 index={idx}
                 total={visiblePinned.length}
-                horizontal={Boolean(isWide)}
-                constraintsRef={pinListRef}
+                singleCol={Boolean(isNarrow)}
+                dragging={dragState.id === item.id}
+                dragOffset={dragState}
+                onDragStart={handleDragStart}
                 onNavigate={navigate}
                 onMove={handleMoveById}
                 onRemove={handleTogglePin}
               />
             ))}
-          </Reorder.Group>
+          </ul>
         )}
       </Panel>
       <SimpleGrid cols={{ base: 1, lg: 3 }}>
@@ -1194,13 +1408,7 @@ export function TrafficPage() {
               </Stack>
             )}
             <SimpleGrid cols={{ base: 1, md: 2 }} spacing="md">
-              <Box
-                p="md"
-                style={{
-                  borderRadius: "var(--mantine-radius-md)",
-                  border: "1px solid var(--mantine-color-default-border)",
-                }}
-              >
+              <Box p="md" className="glass-subbox">
                 <Stack gap="sm">
                   <Group justify="space-between">
                     <Text fw={650} size="sm">
@@ -1249,13 +1457,7 @@ export function TrafficPage() {
                 </Stack>
               </Box>
 
-              <Box
-                p="md"
-                style={{
-                  borderRadius: "var(--mantine-radius-md)",
-                  border: "1px solid var(--mantine-color-default-border)",
-                }}
-              >
+              <Box p="md" className="glass-subbox">
                 <Stack gap="sm">
                   <Group justify="space-between">
                     <Text fw={650} size="sm">

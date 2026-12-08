@@ -215,44 +215,53 @@ export function BandPage() {
               {pending ? " · 有未应用选择" : ""}
             </Text>
             {supported.length ? (
-              <SimpleGrid cols={{ base: 3, sm: 5, lg: 8 }}>
-                {supported.map((b) => (
-                  <Checkbox.Card
-                    key={b}
-                    checked={selection.includes(b)}
-                    disabled={op.busy}
-                    onClick={() => {
-                      if (op.busy) return;
-                      setSelected((s) => ({
-                        ...s,
-                        [key]: s[key].includes(b)
-                          ? s[key].filter((x) => x !== b)
-                          : [...s[key], b].sort((a, b) => a - b),
-                      }));
-                      setEdited(true);
-                    }}
-                    p="sm"
-                    radius="md"
-                  >
-                    <Group gap={6}>
-                      <Checkbox.Indicator />
-                      <Text size="sm">
-                        {key === "lte" ? "B" : "n"}
-                        {b}
-                      </Text>
-                    </Group>
-                    {number(
+              <SimpleGrid cols={{ base: 3, sm: 5, lg: 8 }} pt={6}>
+                {supported.map((b) => {
+                  const isServing =
+                    number(
                       String(current?.band ?? "").replace(/^[Bn]/i, ""),
                     ) === b &&
-                      (key === "lte"
-                        ? !current?.nsa && current?.rat === "LTE"
-                        : current?.rat === "NR") && (
-                        <Badge mt={6} size="xs">
+                    (key === "lte"
+                      ? !current?.nsa && current?.rat === "LTE"
+                      : current?.rat === "NR");
+                  return (
+                    <Checkbox.Card
+                      key={b}
+                      checked={selection.includes(b)}
+                      disabled={op.busy}
+                      className={"band-card" + (isServing ? " is-serving" : "")}
+                      onClick={() => {
+                        if (op.busy) return;
+                        setSelected((s) => ({
+                          ...s,
+                          [key]: s[key].includes(b)
+                            ? s[key].filter((x) => x !== b)
+                            : [...s[key], b].sort((a, b) => a - b),
+                        }));
+                        setEdited(true);
+                      }}
+                      p="sm"
+                      radius="md"
+                    >
+                      <Group gap={6} wrap="nowrap">
+                        <Checkbox.Indicator />
+                        <Text size="sm" fw={isServing ? 600 : 400}>
+                          {key === "lte" ? "B" : "n"}
+                          {b}
+                        </Text>
+                      </Group>
+                      {isServing && (
+                        <Badge
+                          size="xs"
+                          variant="filled"
+                          className="band-serving-badge"
+                        >
                           当前驻网
                         </Badge>
                       )}
-                  </Checkbox.Card>
-                ))}
+                    </Checkbox.Card>
+                  );
+                })}
               </SimpleGrid>
             ) : (
               <Alert color="orange">

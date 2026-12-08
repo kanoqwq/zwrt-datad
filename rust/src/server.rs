@@ -59,6 +59,7 @@ pub(crate) struct Inner {
     identity: crate::identity::Identity,
     efs: crate::efs::Efs,
     static_leases: Mutex<crate::static_leases::Store>,
+    adblock: Mutex<crate::adblock::Store>,
     token: Option<String>,
     sessions: Mutex<Sessions>,
     device_session: Mutex<Option<DeviceSession>>,
@@ -550,6 +551,7 @@ impl App {
                 identity: crate::identity::Identity::new(&data_dir),
                 efs: crate::efs::Efs::new(&data_dir),
                 static_leases: Mutex::new(crate::static_leases::Store::load(&data_dir)),
+                adblock: Mutex::new(crate::adblock::Store::load(&data_dir)),
                 hosts: Mutex::new(crate::hosts::Manager::new(&data_dir)),
                 _data_dir: data_dir,
                 token,
@@ -585,6 +587,13 @@ impl App {
                 let _ = leases.apply_runtime(subnet);
             }
         }
+        {
+            let mut ab = app.inner.adblock.lock().await;
+            if ab.is_enabled() {
+                let _ = ab.apply_runtime();
+            }
+        }
+        app.spawn_adblock_reconcile();
         app.spawn_sampler();
         app.spawn_battery_history();
         app.spawn_ota();
@@ -620,6 +629,27 @@ impl App {
                 } else {
                     tokio::time::sleep(interval).await;
                     app.refresh_snapshot().await;
+                }
+            }
+        });
+    }
+    fn spawn_adblock_reconcile(&self) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let delay = {
+                    let ab = app.inner.adblock.lock().await;
+                    if ab.is_enabled() && !ab.is_runtime_ready() {
+                        // Fast 5s polling during cold boot until OEM brings up dnsmasq/bridge0.
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_secs(30)
+                    }
+                };
+                tokio::time::sleep(delay).await;
+                let mut ab = app.inner.adblock.lock().await;
+                if ab.is_enabled() {
+                    ab.reconcile_runtime();
                 }
             }
         });
@@ -1061,6 +1091,19 @@ impl App {
             .route(
                 "/lan/static-leases/remove",
                 post(lan_static_leases_remove).layer(RequestBodyLimitLayer::new(512)),
+            )
+            .route("/adblock", get(adblock_get))
+            .route(
+                "/adblock/config",
+                post(adblock_config_post).layer(RequestBodyLimitLayer::new(320 * 1024)),
+            )
+            .route(
+                "/adblock/subscriptions/refresh",
+                post(adblock_subs_refresh_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route(
+                "/adblock/test",
+                post(adblock_test_post).layer(RequestBodyLimitLayer::new(1024)),
             )
             .route(
                 "/tasks",
@@ -1679,7 +1722,13 @@ fn capability_controls() -> Vec<&'static str> {
             .copied()
             .filter(|a| ctl.is_u50pro() || !a.starts_with("devui."))
             .collect();
-        controls.extend_from_slice(&["hosts.status", "hosts.save", "hosts.restore"]);
+        controls.extend_from_slice(&[
+            "hosts.status",
+            "hosts.save",
+            "hosts.restore",
+            "adblock.status",
+            "adblock.set_enabled",
+        ]);
         if crate::charge_control::is_available() {
             controls.extend_from_slice(&[
                 "battery.charge_control.get",
@@ -1691,6 +1740,8 @@ fn capability_controls() -> Vec<&'static str> {
     }
     let mut controls = vec![
         "hosts.status",
+        "adblock.status",
+        "adblock.set_enabled",
         "device.login_info",
         "device.login",
         "device.logout",
@@ -2206,6 +2257,27 @@ async fn control(
                     .into_response(),
             };
         }
+    }
+    if action == "adblock.status" {
+        let view = app.inner.adblock.lock().await.summary_view();
+        return control_ok(action, view);
+    }
+    if action == "adblock.set_enabled" {
+        let enabled = match body.get("params").and_then(|v| v.get("enabled")) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) if n.as_i64() == Some(1) => true,
+            Some(Value::Number(n)) if n.as_i64() == Some(0) => false,
+            _ => return invalid_parameter(action, "enabled must be boolean"),
+        };
+        let res = app.inner.adblock.lock().await.set_enabled(enabled);
+        return match res {
+            Ok(view) => control_ok(action, view),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok":false,"action":action,"error":{"code":"adblock_apply_failed","message":err}})),
+            )
+                .into_response(),
+        };
     }
     if action == "battery.charge_control.get" {
         let live = tokio::task::spawn_blocking(crate::battery_history::read_live)
@@ -3186,6 +3258,96 @@ async fn lan_static_leases_remove(
     }
 }
 
+#[derive(Deserialize)]
+struct AdblockRefreshInput {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdblockTestInput {
+    domain: String,
+}
+
+async fn adblock_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let store = app.inner.adblock.lock().await;
+    task_app_reply(StatusCode::OK, store.full_view())
+}
+
+async fn adblock_config_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<crate::adblock::Config>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut store = app.inner.adblock.lock().await;
+    match store.update_config(input) {
+        Ok(mut view) => {
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "adblock_config_failed", "message": err}),
+        ),
+    }
+}
+
+async fn adblock_subs_refresh_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Option<Json<AdblockRefreshInput>>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let target_id = body.and_then(|Json(v)| v.id).filter(|s| !s.trim().is_empty());
+    let targets = {
+        let store = app.inner.adblock.lock().await;
+        store.subscriptions_to_refresh(target_id.as_deref())
+    };
+    if targets.is_empty() {
+        let store = app.inner.adblock.lock().await;
+        return task_app_reply(StatusCode::OK, store.full_view());
+    }
+    let mut results = Vec::with_capacity(targets.len());
+    for (id, url) in targets {
+        let res = crate::adblock::fetch_subscription_text(&url).await;
+        results.push((id, res));
+    }
+    let mut store = app.inner.adblock.lock().await;
+    let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+    let err_count = results.len() - ok_count;
+    let _ = store.save_subscription_downloads(results);
+    let mut view = store.full_view();
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("ok".into(), json!(err_count == 0));
+        obj.insert("refreshed".into(), json!(ok_count));
+        obj.insert("failed".into(), json!(err_count));
+    }
+    task_app_reply(StatusCode::OK, view)
+}
+
+async fn adblock_test_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<AdblockTestInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let store = app.inner.adblock.lock().await;
+    task_app_reply(StatusCode::OK, store.check_domain(&input.domain))
+}
+
 async fn tasks_get(State(app): State<App>, headers: HeaderMap) -> Response {
     if !webshell_auth(&app, &headers, false).await {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -3690,9 +3852,15 @@ mod tests {
     #[test]
     fn capability_controls_match_complete_legacy_count() {
         let controls = capability_controls();
-        assert_eq!(controls.len(), 93);
-        assert_eq!(controls.iter().copied().collect::<HashSet<_>>().len(), 93);
-        for action in ["hosts.status", "hosts.save", "hosts.restore"] {
+        assert_eq!(controls.len(), 96);
+        assert_eq!(controls.iter().copied().collect::<HashSet<_>>().len(), 96);
+        for action in [
+            "hosts.status",
+            "hosts.save",
+            "hosts.restore",
+            "adblock.status",
+            "adblock.set_enabled",
+        ] {
             assert!(controls.contains(&action));
         }
     }

@@ -398,11 +398,7 @@ export function ClientsPage() {
                   <Box
                     key={c.mac || c.ip}
                     p="sm"
-                    style={{
-                      borderRadius: "var(--mantine-radius-md)",
-                      border: "1px solid var(--mantine-color-default-border)",
-                      background: "var(--mantine-color-default-hover)",
-                    }}
+                    className="client-card"
                   >
                     <Group justify="space-between" align="flex-start" wrap="wrap" gap="xs">
                       <Group gap="xs" wrap="nowrap">
