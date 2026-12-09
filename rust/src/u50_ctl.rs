@@ -444,7 +444,7 @@ fn wifi_decode_key(stored: &str) -> String {
                 && STANDARD.encode(text) == stored
                 && !text.chars().any(char::is_control)
         })
-        .unwrap_or_else(|| stored.to_owned())
+        .unwrap_or_else(|| stored.replace('\0', ""))
 }
 fn wifi_encode_key(plain: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1187,7 +1187,7 @@ impl Ctl {
             sections.insert(
                 section,
                 json!({
-                    "ssid": text("SSID"),
+                    "ssid": text("SSID").replace('\0', ""),
                     "key": wifi_decode_key(text("Password")),
                     "encryption": encryption,
                     "disabled": if text("AccessPointSwitchStatus") == "1" { "0" } else { "1" },

@@ -435,7 +435,10 @@ fn parse_leases(text: &str) -> BTreeMap<String, (String, String)> {
         let name = if fields[3] == "*" { "" } else { fields[3] };
         out.insert(
             fields[1].to_ascii_lowercase(),
-            (fields[2].to_owned(), name.chars().take(64).collect()),
+            (
+                fields[2].to_owned(),
+                name.chars().filter(|c| !c.is_control()).take(64).collect(),
+            ),
         );
     }
     out

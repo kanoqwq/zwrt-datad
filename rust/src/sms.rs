@@ -354,7 +354,7 @@ fn decrypt(value: &str, key: Option<&[u8; 32]>) -> Result<Option<String>, String
     input.extend_from_slice(&raw[12..28]);
     cipher
         .decrypt(Nonce::from_slice(&raw[..12]), input.as_ref())
-        .map(|plain| Some(String::from_utf8_lossy(&plain).into_owned()))
+        .map(|plain| Some(String::from_utf8_lossy(&plain).replace('\0', "")))
         .map_err(|_| "SMS envelope authentication failed".into())
 }
 
@@ -365,6 +365,7 @@ fn utf16be_hex(value: &str) -> String {
         .chunks_exact(4)
         .filter_map(|chunk| std::str::from_utf8(chunk).ok())
         .filter_map(|chunk| u16::from_str_radix(chunk, 16).ok())
+        .filter(|&unit| unit != 0)
         .collect();
     String::from_utf16_lossy(&units)
 }
@@ -499,7 +500,10 @@ fn normalize_lists(replies: &[Value], key: Option<&[u8; 32]>) -> Result<Vec<Valu
             .unwrap_or_default();
         let number = decrypt(number_raw, key)?;
         let text = decrypt(text_raw, key)?;
-        let number = number.map_or_else(|| number_raw.to_owned(), |value| utf16be_hex(&value));
+        let number = number.map_or_else(
+            || number_raw.replace('\0', ""),
+            |value| utf16be_hex(&value),
+        );
         let text = utf16be_hex(text.as_deref().unwrap_or(text_raw));
         let tag = item.get("tag").and_then(|value| {
             value
@@ -821,5 +825,12 @@ mod tests {
         assert_eq!(value["stale"], true);
         assert_eq!(value["unread"], 1);
         assert!(value["error"].is_string());
+    }
+
+    #[test]
+    fn utf16be_hex_strips_embedded_and_trailing_nul_padding() {
+        assert_eq!(utf16be_hex("0041000000420000"), "AB");
+        assert!(!utf16be_hex("4F60597D0000").contains('\0'));
+        assert_eq!(utf16be_hex("4F60597D0000"), "你好");
     }
 }
