@@ -123,6 +123,7 @@ export function RepeaterPage() {
   const [bssid, setBssid] = useState("");
   const [autoFailover, setAutoFailover] = useState(true);
   const [blockV6, setBlockV6] = useState(true);
+  const [ipv6Enabled, setIpv6Enabled] = useState(true);
   const [formInit, setFormInit] = useState(false);
   const [manualMac, setManualMac] = useState("");
   const [manualName, setManualName] = useState("");
@@ -143,6 +144,7 @@ export function RepeaterPage() {
       setBssid(data.config.bssid || "");
       setAutoFailover(data.config.auto_failover !== false);
       setBlockV6(data.config.block_cellular_ipv6 !== false);
+      setIpv6Enabled(data.config.ipv6_enabled !== false);
       setFormInit(true);
     }
   }, [data, formInit, networks.length]);
@@ -187,6 +189,7 @@ export function RepeaterPage() {
           setBssid(next.config.bssid || "");
           setAutoFailover(next.config.auto_failover !== false);
           setBlockV6(next.config.block_cellular_ipv6 !== false);
+          setIpv6Enabled(next.config.ipv6_enabled !== false);
         }
         return next;
       },
@@ -208,6 +211,7 @@ export function RepeaterPage() {
       bssid: bssid.trim(),
       auto_failover: autoFailover,
       block_cellular_ipv6: blockV6,
+      ipv6_enabled: ipv6Enabled,
     };
     if (security === "open") {
       payload.clear_password = true;
@@ -223,6 +227,7 @@ export function RepeaterPage() {
       {
         auto_failover: autoFailover,
         block_cellular_ipv6: blockV6,
+        ipv6_enabled: ipv6Enabled,
       },
       "已保存中继路由与防偷跑策略",
     );
@@ -279,6 +284,7 @@ export function RepeaterPage() {
       bssid: modalLockBssid ? connectTarget.bssid : "",
       auto_failover: autoFailover,
       block_cellular_ipv6: blockV6,
+      ipv6_enabled: ipv6Enabled,
     };
     if (isOpen) {
       payload.clear_password = true;
@@ -497,6 +503,16 @@ export function RepeaterPage() {
                 [
                   "中继获取 IP",
                   lease?.ip ? `${lease.ip}/${lease.prefix}` : "—",
+                ],
+                [
+                  "中继 IPv6 (NAT66)",
+                  data?.ipv6_active && data?.ipv6?.addr
+                    ? data.ipv6.addr
+                    : data?.config?.ipv6_enabled === false
+                      ? "已关闭"
+                      : link?.connected
+                        ? "上级未分配 IPv6"
+                        : "—",
                 ],
                 ["上游网关", lease?.gateway || "—"],
                 [
@@ -896,8 +912,15 @@ export function RepeaterPage() {
                   onChange={(e) => setAutoFailover(e.currentTarget.checked)}
                 />
                 <Switch
+                  label="启用中继 IPv6（NAT66）"
+                  description="当上级 Wi-Fi 支持 IPv6 时，自动获取上级公网 IPv6 并通过 NAT66 为中继设备提供上级 IPv6（指定走蜂窝的设备仍走蜂窝 IPv6）。"
+                  checked={ipv6Enabled}
+                  disabled={!avail || op.busy}
+                  onChange={(e) => setIpv6Enabled(e.currentTarget.checked)}
+                />
+                <Switch
                   label="中继生效期间阻断蜂窝 IPv6（防止偷跑流量）"
-                  description="许多普通家庭/酒店 Wi-Fi 仅提供 IPv4；开启后在中继连通期间自动阻断经由蜂窝网卡的 IPv6 转发，避免手机/电脑走蜂窝偷跑流量。"
+                  description="阻断走中继的设备经由蜂窝网卡转发 IPv6，避免上级无 IPv6 或波动时偷跑 SIM 卡流量。"
                   checked={blockV6}
                   disabled={!avail || op.busy}
                   onChange={(e) => setBlockV6(e.currentTarget.checked)}
@@ -976,6 +999,7 @@ export function RepeaterPage() {
                                     bssid: item.bssid,
                                     auto_failover: autoFailover,
                                     block_cellular_ipv6: blockV6,
+                                    ipv6_enabled: ipv6Enabled,
                                   },
                                   `正在切换到已保存网络：${item.ssid}`,
                                 )

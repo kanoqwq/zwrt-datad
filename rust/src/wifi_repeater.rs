@@ -31,6 +31,10 @@ const RULE_PREF_BRIDGE: &str = "110";
 const RULE_PREF_LOCAL: &str = "115";
 const NAT_CHAIN: &str = "ZWRT_REPEATER_NAT";
 const FWD_CHAIN: &str = "ZWRT_REPEATER_FWD";
+const NAT6_CHAIN: &str = "ZWRT_REPEATER_NAT6";
+const FWD6_CHAIN: &str = "ZWRT_REPEATER_FWD6";
+const RAW6_CHAIN: &str = "ZWRT_REPEATER_RAW6";
+const MSS6_CHAIN: &str = "ZWRT_REPEATER_MSS6";
 const V6_CHAIN: &str = "ZWRT_REPEATER_V6";
 const MANGLE_CHAIN: &str = "ZWRT_REPEATER_MARK";
 const SPLIT_FWMARK: &str = "0x40000/0x40000";
@@ -84,6 +88,8 @@ pub struct Config {
     pub auto_failover: bool,
     #[serde(default = "default_true")]
     pub block_cellular_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub ipv6_enabled: bool,
     #[serde(default = "default_route_mode")]
     pub route_mode: String,
     #[serde(default)]
@@ -114,6 +120,7 @@ impl Default for Config {
             security: default_security(),
             auto_failover: true,
             block_cellular_ipv6: true,
+            ipv6_enabled: true,
             route_mode: default_route_mode(),
             split_clients: Vec::new(),
             saved_networks: Vec::new(),
@@ -131,6 +138,7 @@ pub struct UpdateInput {
     pub security: Option<String>,
     pub auto_failover: Option<bool>,
     pub block_cellular_ipv6: Option<bool>,
+    pub ipv6_enabled: Option<bool>,
     pub route_mode: Option<String>,
     pub split_clients: Option<Vec<ClientRule>>,
 }
@@ -713,6 +721,27 @@ fn disable_sta_power_save() {
     }
 }
 
+fn enable_sta_ipv6(enabled: bool, kick_rs: bool) {
+    if !sta_exists() {
+        return;
+    }
+    let base = format!("/proc/sys/net/ipv6/conf/{STA_IFACE}");
+    if !enabled {
+        let _ = fs::write(format!("{base}/accept_ra"), b"0\n");
+        let ip = ip_bin();
+        run_cmd_ignore(&ip, &["-6", "addr", "flush", "dev", STA_IFACE, "scope", "global"]);
+        return;
+    }
+    let _ = fs::write(format!("{base}/accept_ra"), b"2\n");
+    let _ = fs::write(format!("{base}/accept_ra_defrtr"), b"1\n");
+    let _ = fs::write(format!("{base}/accept_ra_pinfo"), b"1\n");
+    let _ = fs::write(format!("{base}/autoconf"), b"1\n");
+    if kick_rs {
+        let _ = fs::write(format!("{base}/disable_ipv6"), b"1\n");
+        let _ = fs::write(format!("{base}/disable_ipv6"), b"0\n");
+    }
+}
+
 fn ensure_sta_iface() -> Result<(), String> {
     let ip = ip_bin();
     if !sta_exists() {
@@ -720,6 +749,11 @@ fn ensure_sta_iface() -> Result<(), String> {
         let iw = iw_bin().ok_or_else(|| "未找到 iw 工具".to_owned())?;
         run_cmd(&iw, &["phy", &phy, "interface", "add", STA_IFACE, "type", "managed"])?;
     }
+    let base = format!("/proc/sys/net/ipv6/conf/{STA_IFACE}");
+    let _ = fs::write(format!("{base}/accept_ra"), b"2\n");
+    let _ = fs::write(format!("{base}/accept_ra_defrtr"), b"1\n");
+    let _ = fs::write(format!("{base}/accept_ra_pinfo"), b"1\n");
+    let _ = fs::write(format!("{base}/autoconf"), b"1\n");
     run_cmd(&ip, &["link", "set", STA_IFACE, "up"])?;
     disable_sta_power_save();
     Ok(())
@@ -742,13 +776,13 @@ fn write_udhcpc_script() -> Result<(), String> {
         r#"#!/bin/sh
 case "$1" in
   deconfig)
-    ip addr flush dev "$interface" 2>/dev/null
+    ip -4 addr flush dev "$interface" 2>/dev/null
     rm -f {LEASE_ENV_PATH}
     ;;
   bound|renew)
     MASK="${{subnet:-255.255.255.0}}"
     GW="$(echo "$router" | awk '{{print $1}}')"
-    ip addr flush dev "$interface" 2>/dev/null
+    ip -4 addr flush dev "$interface" 2>/dev/null
     ip addr add "$ip/$MASK" dev "$interface" 2>/dev/null
     if [ -n "$GW" ]; then
       ip route replace default via "$GW" dev "$interface" table {ROUTE_TABLE} 2>/dev/null
@@ -841,6 +875,469 @@ fn read_sta_ipv4() -> Option<(Ipv4Addr, u8)> {
     None
 }
 
+fn parse_sta_ipv6_addr(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet6 ") {
+            if rest.contains("tentative") || rest.contains("deprecated") {
+                continue;
+            }
+            if let Some(cidr) = rest.split_whitespace().next() {
+                let addr = cidr.split('/').next().unwrap_or("");
+                if !addr.is_empty() && !addr.starts_with("fe80:") && !addr.starts_with("::1") {
+                    return Some(addr.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_sta_ipv6_gw(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.first() == Some(&"default") {
+            if parts.get(1) == Some(&"via") {
+                if let Some(gw) = parts.get(2) {
+                    if !gw.is_empty() {
+                        return Some((*gw).to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_sta_ipv6() -> (Option<String>, Option<String>) {
+    if !sta_exists() {
+        return (None, None);
+    }
+    let ip = ip_bin();
+    let addr = run_cmd(&ip, &["-6", "addr", "show", "dev", STA_IFACE, "scope", "global"])
+        .ok()
+        .and_then(|s| parse_sta_ipv6_addr(&s));
+    let gw = run_cmd(&ip, &["-6", "route", "show", "dev", STA_IFACE])
+        .ok()
+        .and_then(|s| parse_sta_ipv6_gw(&s));
+    (addr, gw)
+}
+
+fn read_lan_ipv6_prefixes() -> Vec<String> {
+    let ip = ip_bin();
+    let mut out = Vec::new();
+    let Ok(raw) = run_cmd(&ip, &["-6", "route", "show", "dev", LAN_BRIDGE]) else {
+        return out;
+    };
+    for line in raw.lines() {
+        let Some(pfx) = line.split_whitespace().next() else {
+            continue;
+        };
+        if pfx == "default"
+            || pfx.starts_with("fe80:")
+            || pfx.starts_with("ff00:")
+            || pfx == "::1"
+        {
+            continue;
+        }
+        if pfx.contains(':') && !out.iter().any(|x| x == pfx) {
+            out.push(pfx.to_owned());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn clear_ipv6_policy_rules_only() {
+    let ip = ip_bin();
+    for pref in [RULE_PREF_LAN, RULE_PREF_SPLIT, RULE_PREF_BRIDGE, RULE_PREF_LOCAL] {
+        for _ in 0..8 {
+            if Command::new(&ip)
+                .args(["-6", "rule", "del", "pref", pref])
+                .output()
+                .map(|o| !o.status.success())
+                .unwrap_or(true)
+            {
+                break;
+            }
+        }
+    }
+}
+
+fn clear_ipv6_nat66_routing() {
+    let ip = ip_bin();
+    clear_ipv6_policy_rules_only();
+    run_cmd_ignore(&ip, &["-6", "route", "flush", "table", ROUTE_TABLE]);
+
+    let ip6t = ip6tables_bin();
+    run_cmd_ignore(&ip6t, &["-t", "raw", "-D", "PREROUTING", "-j", RAW6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "raw", "-F", RAW6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "raw", "-X", RAW6_CHAIN]);
+
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-D", "PREROUTING", "-j", MANGLE_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-F", MANGLE_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-X", MANGLE_CHAIN]);
+
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-D", "FORWARD", "-j", MSS6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-F", MSS6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-X", MSS6_CHAIN]);
+
+    run_cmd_ignore(&ip6t, &["-t", "nat", "-D", "POSTROUTING", "-j", NAT6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "nat", "-F", NAT6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "nat", "-X", NAT6_CHAIN]);
+
+    run_cmd_ignore(&ip6t, &["-D", "FORWARD", "-j", FWD6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-F", FWD6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-X", FWD6_CHAIN]);
+}
+
+fn install_ipv6_mangle_split_marks(split_macs: &[String]) {
+    let ip6t = ip6tables_bin();
+    if split_macs.is_empty() {
+        run_cmd_ignore(&ip6t, &["-t", "mangle", "-D", "PREROUTING", "-j", MANGLE_CHAIN]);
+        run_cmd_ignore(&ip6t, &["-t", "mangle", "-F", MANGLE_CHAIN]);
+        run_cmd_ignore(&ip6t, &["-t", "mangle", "-X", MANGLE_CHAIN]);
+        return;
+    }
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-N", MANGLE_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-F", MANGLE_CHAIN]);
+    for mac in split_macs {
+        run_cmd_ignore(
+            &ip6t,
+            &[
+                "-t",
+                "mangle",
+                "-A",
+                MANGLE_CHAIN,
+                "-i",
+                LAN_BRIDGE,
+                "-m",
+                "mac",
+                "--mac-source",
+                mac,
+                "-j",
+                "MARK",
+                "--set-xmark",
+                SPLIT_FWMARK,
+            ],
+        );
+    }
+    if Command::new(&ip6t)
+        .args(["-t", "mangle", "-C", "PREROUTING", "-j", MANGLE_CHAIN])
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        run_cmd_ignore(
+            &ip6t,
+            &["-t", "mangle", "-I", "PREROUTING", "1", "-j", MANGLE_CHAIN],
+        );
+    }
+}
+
+fn install_ipv6_nat66_routing(
+    v6_gw: &str,
+    lan_prefixes: &[String],
+    route_mode: &str,
+    split_macs: &[String],
+) {
+    let ip = ip_bin();
+    let ip6t = ip6tables_bin();
+    let only_selected = route_mode == MODE_ONLY_SELECTED_REPEATER;
+
+    // In whitelist mode with no selected repeater clients, keep native cellular IPv6 untouched.
+    if only_selected && split_macs.is_empty() {
+        clear_ipv6_nat66_routing();
+        return;
+    }
+
+    run_cmd_ignore(&ip, &["-6", "route", "flush", "table", ROUTE_TABLE]);
+    for pfx in lan_prefixes {
+        run_cmd_ignore(
+            &ip,
+            &["-6", "route", "replace", pfx, "dev", LAN_BRIDGE, "table", ROUTE_TABLE],
+        );
+    }
+    run_cmd_ignore(
+        &ip,
+        &[
+            "-6",
+            "route",
+            "replace",
+            "default",
+            "via",
+            v6_gw,
+            "dev",
+            STA_IFACE,
+            "table",
+            ROUTE_TABLE,
+        ],
+    );
+
+    install_ipv6_mangle_split_marks(split_macs);
+
+    // Prevent Qualcomm shortcut_fe_cm (which looks up IPv6 dest_dev via main/from-all
+    // without iif/mark) from hijacking native cellular-routed clients onto zwrt_sta0:
+    // mark cellular-routed IPv6 traffic NOTRACK in raw PREROUTING while keeping repeater
+    // NAT66 clients tracked so SFE accelerates them onto zwrt_sta0 via pref 115.
+    let need_raw_notrack = only_selected || !split_macs.is_empty();
+    if need_raw_notrack {
+        run_cmd_ignore(&ip6t, &["-t", "raw", "-N", RAW6_CHAIN]);
+        run_cmd_ignore(&ip6t, &["-t", "raw", "-F", RAW6_CHAIN]);
+        if only_selected {
+            for mac in split_macs {
+                run_cmd_ignore(
+                    &ip6t,
+                    &[
+                        "-t",
+                        "raw",
+                        "-A",
+                        RAW6_CHAIN,
+                        "-i",
+                        LAN_BRIDGE,
+                        "-m",
+                        "mac",
+                        "--mac-source",
+                        mac,
+                        "-j",
+                        "RETURN",
+                    ],
+                );
+            }
+            run_cmd_ignore(
+                &ip6t,
+                &["-t", "raw", "-A", RAW6_CHAIN, "-i", LAN_BRIDGE, "-j", "NOTRACK"],
+            );
+        } else {
+            for mac in split_macs {
+                run_cmd_ignore(
+                    &ip6t,
+                    &[
+                        "-t",
+                        "raw",
+                        "-A",
+                        RAW6_CHAIN,
+                        "-i",
+                        LAN_BRIDGE,
+                        "-m",
+                        "mac",
+                        "--mac-source",
+                        mac,
+                        "-j",
+                        "NOTRACK",
+                    ],
+                );
+            }
+        }
+        run_cmd_ignore(
+            &ip6t,
+            &["-t", "raw", "-A", RAW6_CHAIN, "-i", "rmnet_data+", "-j", "NOTRACK"],
+        );
+        if Command::new(&ip6t)
+            .args(["-t", "raw", "-C", "PREROUTING", "-j", RAW6_CHAIN])
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            run_cmd_ignore(
+                &ip6t,
+                &["-t", "raw", "-I", "PREROUTING", "1", "-j", RAW6_CHAIN],
+            );
+        }
+    } else {
+        run_cmd_ignore(&ip6t, &["-t", "raw", "-D", "PREROUTING", "-j", RAW6_CHAIN]);
+        run_cmd_ignore(&ip6t, &["-t", "raw", "-F", RAW6_CHAIN]);
+        run_cmd_ignore(&ip6t, &["-t", "raw", "-X", RAW6_CHAIN]);
+    }
+
+    clear_ipv6_policy_rules_only();
+    for pfx in lan_prefixes {
+        run_cmd_ignore(
+            &ip,
+            &["-6", "rule", "add", "pref", RULE_PREF_LAN, "to", pfx, "lookup", "main"],
+        );
+    }
+    if only_selected {
+        run_cmd_ignore(
+            &ip,
+            &[
+                "-6",
+                "rule",
+                "add",
+                "pref",
+                RULE_PREF_SPLIT,
+                "iif",
+                LAN_BRIDGE,
+                "fwmark",
+                SPLIT_FWMARK,
+                "lookup",
+                ROUTE_TABLE,
+            ],
+        );
+        run_cmd_ignore(
+            &ip,
+            &[
+                "-6",
+                "rule",
+                "add",
+                "pref",
+                RULE_PREF_BRIDGE,
+                "iif",
+                LAN_BRIDGE,
+                "lookup",
+                "main",
+            ],
+        );
+    } else {
+        if !split_macs.is_empty() {
+            run_cmd_ignore(
+                &ip,
+                &[
+                    "-6",
+                    "rule",
+                    "add",
+                    "pref",
+                    RULE_PREF_SPLIT,
+                    "iif",
+                    LAN_BRIDGE,
+                    "fwmark",
+                    SPLIT_FWMARK,
+                    "lookup",
+                    "main",
+                ],
+            );
+        }
+        run_cmd_ignore(
+            &ip,
+            &[
+                "-6",
+                "rule",
+                "add",
+                "pref",
+                RULE_PREF_BRIDGE,
+                "iif",
+                LAN_BRIDGE,
+                "lookup",
+                ROUTE_TABLE,
+            ],
+        );
+    }
+    // Required so Qualcomm SFE IPv6 (`sfe_cm_find_dev_and_mac_addr`) resolves
+    // `dest_dev = zwrt_sta0` instead of `rmnet_data0` for accelerated NAT66 flows.
+    run_cmd_ignore(
+        &ip,
+        &["-6", "rule", "add", "pref", RULE_PREF_LOCAL, "from", "all", "lookup", ROUTE_TABLE],
+    );
+
+    // Clamp IPv6 TCP MSS in mangle FORWARD (both SYN and SYN-ACK, before filter ACCEPT)
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-N", MSS6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "mangle", "-F", MSS6_CHAIN]);
+    run_cmd_ignore(
+        &ip6t,
+        &[
+            "-t",
+            "mangle",
+            "-A",
+            MSS6_CHAIN,
+            "-o",
+            STA_IFACE,
+            "-p",
+            "tcp",
+            "--tcp-flags",
+            "SYN,RST",
+            "SYN",
+            "-j",
+            "TCPMSS",
+            "--clamp-mss-to-pmtu",
+        ],
+    );
+    run_cmd_ignore(
+        &ip6t,
+        &[
+            "-t",
+            "mangle",
+            "-A",
+            MSS6_CHAIN,
+            "-i",
+            STA_IFACE,
+            "-p",
+            "tcp",
+            "--tcp-flags",
+            "SYN,RST",
+            "SYN",
+            "-j",
+            "TCPMSS",
+            "--clamp-mss-to-pmtu",
+        ],
+    );
+    if Command::new(&ip6t)
+        .args(["-t", "mangle", "-C", "FORWARD", "-j", MSS6_CHAIN])
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        run_cmd_ignore(
+            &ip6t,
+            &["-t", "mangle", "-I", "FORWARD", "1", "-j", MSS6_CHAIN],
+        );
+    }
+
+    // NAT66 masquerade on zwrt_sta0
+    run_cmd_ignore(&ip6t, &["-t", "nat", "-N", NAT6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-t", "nat", "-F", NAT6_CHAIN]);
+    run_cmd_ignore(
+        &ip6t,
+        &["-t", "nat", "-A", NAT6_CHAIN, "-o", STA_IFACE, "-j", "MASQUERADE"],
+    );
+    if Command::new(&ip6t)
+        .args(["-t", "nat", "-C", "POSTROUTING", "-j", NAT6_CHAIN])
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        run_cmd_ignore(
+            &ip6t,
+            &["-t", "nat", "-I", "POSTROUTING", "1", "-j", NAT6_CHAIN],
+        );
+    }
+
+    // IPv6 FORWARD accept (appended AFTER ZWRT_ADBLOCK_FWD)
+    run_cmd_ignore(&ip6t, &["-N", FWD6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-F", FWD6_CHAIN]);
+    run_cmd_ignore(
+        &ip6t,
+        &[
+            "-A",
+            FWD6_CHAIN,
+            "-i",
+            LAN_BRIDGE,
+            "-o",
+            STA_IFACE,
+            "-j",
+            "ACCEPT",
+        ],
+    );
+    run_cmd_ignore(
+        &ip6t,
+        &[
+            "-A",
+            FWD6_CHAIN,
+            "-i",
+            STA_IFACE,
+            "-o",
+            LAN_BRIDGE,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED",
+            "-j",
+            "ACCEPT",
+        ],
+    );
+    run_cmd_ignore(&ip6t, &["-D", "FORWARD", "-j", FWD6_CHAIN]);
+    run_cmd_ignore(&ip6t, &["-A", "FORWARD", "-j", FWD6_CHAIN]);
+}
+
 fn clear_policy_routes() {
     let ip = ip_bin();
     for pref in [
@@ -863,6 +1360,8 @@ fn clear_policy_routes() {
         }
     }
     run_cmd_ignore(&ip, &["route", "flush", "table", ROUTE_TABLE]);
+    clear_ipv6_policy_rules_only();
+    run_cmd_ignore(&ip, &["-6", "route", "flush", "table", ROUTE_TABLE]);
 }
 
 fn clear_firewall_rules() {
@@ -883,6 +1382,7 @@ fn clear_firewall_rules() {
     run_cmd_ignore(&ip6t, &["-D", "FORWARD", "-j", V6_CHAIN]);
     run_cmd_ignore(&ip6t, &["-F", V6_CHAIN]);
     run_cmd_ignore(&ip6t, &["-X", V6_CHAIN]);
+    clear_ipv6_nat66_routing();
 }
 
 fn install_mangle_split_marks(split_macs: &[String]) {
@@ -1137,6 +1637,8 @@ struct AppliedRoute {
     block_v6: bool,
     route_mode: String,
     split_macs: Vec<String>,
+    v6_gw: Option<String>,
+    lan_v6_prefixes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1192,11 +1694,34 @@ fn routing_intact(mode: &AppliedMode) -> bool {
             if !has_route {
                 return false;
             }
-            Command::new(&ipt)
+            if !Command::new(&ipt)
                 .args(["-t", "nat", "-C", "POSTROUTING", "-j", NAT_CHAIN])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
+            {
+                return false;
+            }
+            if let Some(ref gw6) = r.v6_gw {
+                if !only_selected || !r.split_macs.is_empty() {
+                    let ip6t = ip6tables_bin();
+                    let v6_rule_ok = run_cmd(&ip, &["-6", "rule", "show", "pref", RULE_PREF_LOCAL])
+                        .map(|s| s.contains("lookup 108"))
+                        .unwrap_or(false);
+                    let v6_route_ok = run_cmd(&ip, &["-6", "route", "show", "table", ROUTE_TABLE])
+                        .map(|s| s.contains(&format!("default via {gw6}")))
+                        .unwrap_or(false);
+                    let nat6_ok = Command::new(&ip6t)
+                        .args(["-t", "nat", "-C", "POSTROUTING", "-j", NAT6_CHAIN])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if !v6_rule_ok || !v6_route_ok || !nat6_ok {
+                        return false;
+                    }
+                }
+            }
+            true
         }
         AppliedMode::Holdoff {
             route_mode,
@@ -1231,6 +1756,7 @@ pub struct Store {
     routing_active: bool,
     applied_mode: AppliedMode,
     last_dhcp_kick: Option<Instant>,
+    last_v6_rs_kick: Option<Instant>,
     subnet_conflict: Option<String>,
     last_error: Option<String>,
     last_scan: Vec<ScannedNetwork>,
@@ -1250,6 +1776,7 @@ impl Store {
             routing_active: false,
             applied_mode: AppliedMode::None,
             last_dhcp_kick: None,
+            last_v6_rs_kick: None,
             subnet_conflict: None,
             last_error: None,
             last_scan: Vec::new(),
@@ -1473,6 +2000,9 @@ impl Store {
         if let Some(v) = input.block_cellular_ipv6 {
             next.block_cellular_ipv6 = v;
         }
+        if let Some(v) = input.ipv6_enabled {
+            next.ipv6_enabled = v;
+        }
         if let Some(mode) = input.route_mode {
             let m = mode.trim().to_ascii_lowercase();
             if m == MODE_ALL_EXCEPT_CELLULAR || m == MODE_ONLY_SELECTED_REPEATER {
@@ -1686,6 +2216,7 @@ impl Store {
                     );
                 }
                 install_mangle_split_marks(&split_macs);
+                clear_ipv6_nat66_routing();
                 install_v6_guard(self.config.block_cellular_ipv6, route_mode, &split_macs);
                 sync_dnsmasq_upstream(None);
                 self.applied_mode = desired;
@@ -1698,14 +2229,38 @@ impl Store {
 
         // Flush stale IP/lease immediately when link drops so a subsequent AP never inherits an old lease.
         if !link.connected {
-            if read_sta_ipv4().is_some() || Path::new(LEASE_ENV_PATH).exists() {
+            if read_sta_ipv4().is_some()
+                || read_sta_ipv6().0.is_some()
+                || Path::new(LEASE_ENV_PATH).exists()
+            {
                 let ip = ip_bin();
-                run_cmd_ignore(&ip, &["addr", "flush", "dev", STA_IFACE]);
+                run_cmd_ignore(&ip, &["-4", "addr", "flush", "dev", STA_IFACE]);
+                run_cmd_ignore(&ip, &["-6", "addr", "flush", "dev", STA_IFACE, "scope", "global"]);
                 let _ = fs::remove_file(LEASE_ENV_PATH);
             }
             self.last_dhcp_kick = None;
+            self.last_v6_rs_kick = None;
             self.apply_disconnected_policy();
             return;
+        }
+
+        if self.config.ipv6_enabled {
+            let (cur_v6_addr, cur_v6_gw) = read_sta_ipv6();
+            let need_rs = cur_v6_addr.is_none() || cur_v6_gw.is_none();
+            let should_kick_rs = need_rs
+                && self
+                    .last_v6_rs_kick
+                    .map(|t| t.elapsed() >= Duration::from_secs(30))
+                    .unwrap_or(true);
+            enable_sta_ipv6(true, should_kick_rs);
+            if should_kick_rs {
+                self.last_v6_rs_kick = Some(Instant::now());
+            } else if !need_rs {
+                self.last_v6_rs_kick = None;
+            }
+        } else {
+            self.last_v6_rs_kick = None;
+            enable_sta_ipv6(false, false);
         }
 
         let lease = read_lease_env();
@@ -1752,6 +2307,17 @@ impl Store {
             let route_mode = self.effective_route_mode();
             let only_selected = route_mode == MODE_ONLY_SELECTED_REPEATER;
             let split_macs = self.split_macs();
+            let (v6_addr, v6_gw_raw) = if self.config.ipv6_enabled {
+                read_sta_ipv6()
+            } else {
+                (None, None)
+            };
+            let v6_gw = if v6_addr.is_some() { v6_gw_raw } else { None };
+            let lan_v6_prefixes = if v6_gw.is_some() {
+                read_lan_ipv6_prefixes()
+            } else {
+                Vec::new()
+            };
 
             let desired = AppliedMode::Routing(AppliedRoute {
                 lan_cidr: lan_cidr.clone(),
@@ -1761,6 +2327,8 @@ impl Store {
                 block_v6: self.config.block_cellular_ipv6,
                 route_mode: route_mode.to_owned(),
                 split_macs: split_macs.clone(),
+                v6_gw: v6_gw.clone(),
+                lan_v6_prefixes: lan_v6_prefixes.clone(),
             });
 
             // Zero-flap fast path: do NOT delete/re-add rules or flush NAT chains when already intact!
@@ -1873,6 +2441,11 @@ impl Store {
                 }
 
                 install_firewall_rules(self.config.block_cellular_ipv6, route_mode, &split_macs);
+                if let Some(ref gw6) = v6_gw {
+                    install_ipv6_nat66_routing(gw6, &lan_v6_prefixes, route_mode, &split_macs);
+                } else {
+                    clear_ipv6_nat66_routing();
+                }
                 set_wlan_ssr_level("RELATED");
                 disable_sta_power_save();
                 self.applied_mode = desired;
@@ -1960,6 +2533,17 @@ impl Store {
         let lan_cidr = read_bridge_ipv4()
             .map(|(ip, p)| format!("{}/{p}", ipv4_network(ip, p)))
             .unwrap_or_default();
+        let (v6_addr, v6_gw) = if link.connected && self.config.ipv6_enabled {
+            read_sta_ipv6()
+        } else {
+            (None, None)
+        };
+        let ipv6_active = matches!(
+            &self.applied_mode,
+            AppliedMode::Routing(r)
+                if r.v6_gw.is_some()
+                    && (r.route_mode != MODE_ONLY_SELECTED_REPEATER || !r.split_macs.is_empty())
+        );
 
         json!({
             "available": avail,
@@ -1970,6 +2554,7 @@ impl Store {
             "state": state_code,
             "wpa_state": wpa_state,
             "routing_active": self.routing_active,
+            "ipv6_active": ipv6_active,
             "failover_active": self.config.enabled && !self.routing_active && self.config.auto_failover,
             "subnet_conflict": self.subnet_conflict,
             "last_error": self.last_error,
@@ -1980,11 +2565,17 @@ impl Store {
                 "has_password": !self.config.password.is_empty(),
                 "auto_failover": self.config.auto_failover,
                 "block_cellular_ipv6": self.config.block_cellular_ipv6,
+                "ipv6_enabled": self.config.ipv6_enabled,
                 "route_mode": self.effective_route_mode(),
                 "split_clients": self.config.split_clients,
             },
             "link": link,
             "lease": lease,
+            "ipv6": {
+                "addr": v6_addr,
+                "gateway": v6_gw,
+                "active": ipv6_active,
+            },
             "saved_networks": saved_view,
             "last_scan": self.last_scan,
             "last_scan_at": self.last_scan_at,
@@ -2120,5 +2711,27 @@ BSS 82:af:ca:5c:ac:27(on zwrt_sta0)
             name: "".into(),
         }])
         .is_err());
+    }
+
+    #[test]
+    fn parses_sta_ipv6_address_and_ra_gateway() {
+        let addr_out = "\
+25: zwrt_sta0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500
+    inet6 2408:8454:fc81:b8bf:bad4:bcff:fe8e:3323/64 scope global dynamic mngtmpaddr
+       valid_lft forever preferred_lft forever
+    inet6 fe80::bad4:bcff:fe8e:3323/64 scope link
+";
+        let route_out = "\
+fe80::/64 proto kernel metric 256 pref medium
+default via fe80::211:22ff:fe33:4512 proto ra metric 1024 expires 65532sec pref medium
+";
+        assert_eq!(
+            parse_sta_ipv6_addr(addr_out).as_deref(),
+            Some("2408:8454:fc81:b8bf:bad4:bcff:fe8e:3323")
+        );
+        assert_eq!(
+            parse_sta_ipv6_gw(route_out).as_deref(),
+            Some("fe80::211:22ff:fe33:4512")
+        );
     }
 }
