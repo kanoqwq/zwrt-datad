@@ -217,7 +217,7 @@ export function StaticLeasesPanel({
           </Text>
           {!supported ? (
             <Text size="xs" c="dimmed">
-              当前固件环境未检测到 dnsmasq conf-dir，暂不支持静态地址分配。
+              当前固件环境未检测到可用的 dnsmasq，暂不支持静态地址分配。
             </Text>
           ) : leases.length === 0 ? (
             <Text size="xs" c="dimmed">

@@ -233,10 +233,10 @@ export function AdblockPage() {
                   color="yellow"
                   variant="light"
                   icon={<AlertTriangle size={16} />}
-                  title="当前环境未检测到 dnsmasq conf-dir"
+                  title="当前环境未检测到可用的 dnsmasq"
                 >
-                  规则仍可编辑和保存，但仅在带 <Code>/tmp/dnsmasq.conf</Code> 与{" "}
-                  <Code>conf-dir=/tmp/dnsmasq.d</Code> 的设备上生效。
+                  规则仍可编辑和保存，但仅在带可写 dnsmasq 配置文件或运行中 dnsmasq
+                  的设备上生效（启用时会自动配置 <Code>conf-dir=/tmp/dnsmasq.d</Code>）。
                 </Alert>
               )}
               {data.last_error && (

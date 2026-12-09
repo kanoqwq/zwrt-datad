@@ -18,16 +18,12 @@ use std::{
     net::Ipv4Addr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 const MAX_STATIC_LEASES: usize = 64;
 const STORE_FILENAME: &str = "static-leases.json";
 const RUNTIME_CONF_PATH: &str = "/tmp/dnsmasq.d/zwrt-static-leases.conf";
 const RUNTIME_HOSTS_PATH: &str = "/tmp/zwrt-dhcp-hosts.conf";
-const DNSMASQ_MAIN_CONF: &str = "/tmp/dnsmasq.conf";
-const DNSMASQ_CONF_DIR: &str = "/tmp/dnsmasq.d";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StaticLease {
@@ -119,14 +115,9 @@ fn sort_leases(leases: &mut [StaticLease]) {
     });
 }
 
-/// Check whether `/tmp/dnsmasq.conf` exists and includes `conf-dir=/tmp/dnsmasq.d`.
+/// Check whether dnsmasq is available and can load `/tmp/dnsmasq.d` drop-ins.
 pub fn dnsmasq_supported() -> bool {
-    let Ok(text) = fs::read_to_string(DNSMASQ_MAIN_CONF) else {
-        return false;
-    };
-    text.lines()
-        .any(|line| line.trim() == format!("conf-dir={DNSMASQ_CONF_DIR}"))
-        && Path::new(DNSMASQ_CONF_DIR).is_dir()
+    crate::adblock::dnsmasq_supported()
 }
 
 fn format_hosts_file(leases: &[StaticLease], subnet: Option<LanSubnet>) -> String {
@@ -159,143 +150,6 @@ fn write_atomic_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), Strin
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
         .map_err(|e| format!("chmod failed: {e}"))?;
     fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}"))
-}
-
-fn proc_start_ticks(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')')?.1;
-    // Field 22 in /proc/pid/stat is index 19 after the closing `)` of comm.
-    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
-}
-
-/// Find the running main `dnsmasq` PID (`-C /tmp/dnsmasq.conf`), its start ticks,
-/// and exact command line arguments.
-fn find_main_dnsmasq() -> Option<(u32, u64, Vec<String>)> {
-    let entries = fs::read_dir("/proc").ok()?;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
-            continue;
-        };
-        if raw.is_empty() {
-            continue;
-        }
-        let args: Vec<String> = raw
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
-        let is_dnsmasq = args
-            .first()
-            .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
-            == Some("dnsmasq");
-        if !is_dnsmasq {
-            continue;
-        }
-        let matches_main_conf = args
-            .windows(2)
-            .any(|w| w[0] == "-C" && w[1] == DNSMASQ_MAIN_CONF);
-        if matches_main_conf {
-            let ticks = proc_start_ticks(pid)?;
-            return Some((pid, ticks, args));
-        }
-    }
-    None
-}
-
-fn dnsmasq_binary() -> String {
-    if Path::new("/usr/bin/dnsmasq").exists() {
-        "/usr/bin/dnsmasq".into()
-    } else if Path::new("/usr/sbin/dnsmasq").exists() {
-        "/usr/sbin/dnsmasq".into()
-    } else {
-        "dnsmasq".into()
-    }
-}
-
-fn test_dnsmasq_config() -> Result<(), String> {
-    let status = Command::new(dnsmasq_binary())
-        .args(["--test", "-C", DNSMASQ_MAIN_CONF])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("dnsmasq --test failed to run: {e}"))?;
-    if status.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&status.stderr).trim().to_owned();
-        Err(if err.is_empty() {
-            "dnsmasq config syntax test failed".into()
-        } else {
-            err
-        })
-    }
-}
-
-fn reload_or_restart_dnsmasq(loaded: &mut Option<(u32, u64)>) -> Result<&'static str, String> {
-    let Some((pid, ticks, args)) = find_main_dnsmasq() else {
-        *loaded = None;
-        return Ok("noop");
-    };
-
-    if *loaded == Some((pid, ticks)) {
-        // Running dnsmasq already loaded `dhcp-hostsfile=/tmp/zwrt-dhcp-hosts.conf`;
-        // SIGHUP hot-reloads the hostsfile with zero downtime.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) };
-        if rc == 0 {
-            return Ok("sighup");
-        }
-    }
-
-    // First time attaching `conf-dir` drop-in (or dnsmasq was restarted by OEM):
-    // cleanly restart dnsmasq with its exact original argv so it reads `conf-dir`.
-    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if !Path::new(&format!("/proc/{pid}")).exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if Path::new(&format!("/proc/{pid}")).exists() {
-        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    let bin = dnsmasq_binary();
-    let restart_args: Vec<&str> = if args.len() > 1 {
-        args[1..].iter().map(String::as_str).collect()
-    } else {
-        vec!["-c", "300", "-C", DNSMASQ_MAIN_CONF, "-z"]
-    };
-    let status = Command::new(&bin)
-        .args(&restart_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("dnsmasq restart failed: {e}"))?;
-    if !status.success() {
-        return Err(format!("dnsmasq exited with status {}", status));
-    }
-
-    // Wait briefly for daemonized dnsmasq PID to appear and record its identity.
-    let wait_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < wait_deadline {
-        if let Some((new_pid, new_ticks, _)) = find_main_dnsmasq() {
-            *loaded = Some((new_pid, new_ticks));
-            return Ok("restart");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    *loaded = None;
-    Ok("restart")
 }
 
 impl Store {
@@ -363,7 +217,7 @@ impl Store {
     }
 
     /// Synchronize saved static leases to `/tmp/dnsmasq.d/` and reload dnsmasq.
-    /// Safe no-op when dnsmasq `conf-dir` is absent (e.g. non-U50 / host tests).
+    /// Safe no-op when dnsmasq is absent (e.g. non-U50 / host tests).
     pub fn apply_runtime(&mut self, subnet: Option<LanSubnet>) -> Result<&'static str, String> {
         if !dnsmasq_supported() {
             return Ok("noop");
@@ -377,42 +231,82 @@ impl Store {
             let _ = fs::remove_file(conf_path);
             let _ = fs::remove_file(hosts_path);
             if had_conf {
-                // Re-write empty hostsfile or restart dnsmasq cleanly so removed
-                // reservations stop being served.
-                return reload_or_restart_dnsmasq(&mut self.loaded_dnsmasq);
+                // Restart dnsmasq cleanly so removed reservations stop being served.
+                return crate::adblock::reload_or_restart_dnsmasq(
+                    &mut self.loaded_dnsmasq,
+                    true,
+                    false,
+                );
             }
             return Ok("noop");
         }
 
+        let injected_conf_dir = crate::adblock::ensure_dnsmasq_conf_dir()?;
+
         let prev_conf = fs::read(conf_path).ok();
         let prev_hosts = fs::read(hosts_path).ok();
-
-        write_atomic_mode(hosts_path, hosts_body.as_bytes(), 0o644)?;
         let conf_content = format!("dhcp-hostsfile={RUNTIME_HOSTS_PATH}\n");
-        write_atomic_mode(conf_path, conf_content.as_bytes(), 0o644)?;
+        let conf_changed =
+            injected_conf_dir || prev_conf.as_deref() != Some(conf_content.as_bytes());
+        let hosts_changed = prev_hosts.as_deref() != Some(hosts_body.as_bytes());
 
-        if let Err(err) = test_dnsmasq_config() {
-            // Roll back immediately so dnsmasq is never left with an invalid drop-in.
-            match prev_conf {
-                Some(b) => {
-                    let _ = write_atomic_mode(conf_path, &b, 0o644);
-                }
-                None => {
-                    let _ = fs::remove_file(conf_path);
-                }
-            }
-            match prev_hosts {
-                Some(b) => {
-                    let _ = write_atomic_mode(hosts_path, &b, 0o644);
-                }
-                None => {
-                    let _ = fs::remove_file(hosts_path);
-                }
-            }
-            return Err(err);
+        if hosts_changed {
+            write_atomic_mode(hosts_path, hosts_body.as_bytes(), 0o644)?;
+        }
+        if conf_changed {
+            write_atomic_mode(conf_path, conf_content.as_bytes(), 0o644)?;
         }
 
-        reload_or_restart_dnsmasq(&mut self.loaded_dnsmasq)
+        if conf_changed || hosts_changed {
+            if let Err(err) = crate::adblock::test_dnsmasq_config() {
+                // Roll back immediately so dnsmasq is never left with an invalid drop-in.
+                match prev_conf {
+                    Some(b) => {
+                        let _ = write_atomic_mode(conf_path, &b, 0o644);
+                    }
+                    None => {
+                        let _ = fs::remove_file(conf_path);
+                    }
+                }
+                match prev_hosts {
+                    Some(b) => {
+                        let _ = write_atomic_mode(hosts_path, &b, 0o644);
+                    }
+                    None => {
+                        let _ = fs::remove_file(hosts_path);
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        if !conf_changed
+            && self.loaded_dnsmasq.is_none()
+            && let Some((pid, ticks, _)) = crate::adblock::find_main_dnsmasq()
+        {
+            self.loaded_dnsmasq = Some((pid, ticks));
+        }
+        crate::adblock::reload_or_restart_dnsmasq(
+            &mut self.loaded_dnsmasq,
+            conf_changed,
+            hosts_changed,
+        )
+    }
+
+    pub fn needs_reconcile(&self) -> bool {
+        !self.leases.is_empty()
+            && dnsmasq_supported()
+            && (!crate::adblock::dnsmasq_conf_dir_active()
+                || !Path::new(RUNTIME_CONF_PATH).exists()
+                || !Path::new(RUNTIME_HOSTS_PATH).exists())
+    }
+
+    /// Re-apply static leases if OEM regenerated `/tmp/dnsmasq.conf` without `conf-dir`
+    /// or wiped `/tmp/dnsmasq.d/zwrt-static-leases.conf`.
+    pub fn reconcile_runtime(&mut self, subnet: Option<LanSubnet>) {
+        if self.needs_reconcile() {
+            let _ = self.apply_runtime(subnet);
+        }
     }
 
     /// Add or update a static lease for `mac` and apply immediately.

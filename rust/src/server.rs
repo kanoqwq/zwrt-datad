@@ -668,9 +668,18 @@ impl App {
                     }
                 };
                 tokio::time::sleep(delay).await;
-                let mut ab = app.inner.adblock.lock().await;
-                if ab.is_enabled() {
-                    ab.reconcile_runtime();
+                {
+                    let mut ab = app.inner.adblock.lock().await;
+                    if ab.is_enabled() {
+                        ab.reconcile_runtime();
+                    }
+                }
+                let needs_leases = { app.inner.static_leases.lock().await.needs_reconcile() };
+                if needs_leases {
+                    let lan_now = lan_view(&app).await;
+                    let subnet = crate::static_leases::LanSubnet::from_lan_view(&lan_now);
+                    let mut leases = app.inner.static_leases.lock().await;
+                    leases.reconcile_runtime(subnet);
                 }
             }
         });

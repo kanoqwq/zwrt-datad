@@ -1586,16 +1586,7 @@ fn install_v6_guard(block_v6: bool, route_mode: &str, split_macs: &[String]) {
     }
 }
 
-fn dnsmasq_conf_has_conf_dir() -> bool {
-    fs::read_to_string("/tmp/dnsmasq.conf")
-        .map(|s| s.lines().any(|l| l.trim() == "conf-dir=/tmp/dnsmasq.d"))
-        .unwrap_or(true)
-}
-
 fn sync_dnsmasq_upstream(dns_servers: Option<&[String]>) {
-    if !Path::new("/tmp/dnsmasq.d").is_dir() {
-        return;
-    }
     let desired = match dns_servers {
         Some(list) if !list.is_empty() => {
             let mut body = String::from("# Managed by zwrt-datad Wi-Fi Repeater\nno-resolv\n");
@@ -1608,13 +1599,19 @@ fn sync_dnsmasq_upstream(dns_servers: Option<&[String]>) {
     };
     let current = fs::read_to_string(DNSMASQ_DNS_CONF).ok();
     if current == desired {
-        if desired.is_some() && !dnsmasq_conf_has_conf_dir() {
+        if desired.is_some() && !crate::adblock::dnsmasq_conf_dir_active() {
             let _ = crate::adblock::reload_dnsmasq_conf();
         }
         return;
     }
     match desired {
         Some(content) => {
+            if !crate::adblock::dnsmasq_supported() {
+                return;
+            }
+            if crate::adblock::ensure_dnsmasq_conf_dir().is_err() {
+                return;
+            }
             if fs::write(DNSMASQ_DNS_CONF, content.as_bytes()).is_ok() {
                 let _ = crate::adblock::reload_dnsmasq_conf();
             }

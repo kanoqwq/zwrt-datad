@@ -801,13 +801,212 @@ pub fn validate_sub_url(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_owned())
 }
 
-pub fn dnsmasq_supported() -> bool {
-    let Ok(text) = fs::read_to_string(DNSMASQ_MAIN_CONF) else {
+fn conf_dir_value_matches(val: &str, target_dir: &str) -> bool {
+    let target = target_dir.trim_end_matches('/');
+    let mut parts = val.split(',');
+    let Some(dir_part) = parts.next() else {
         return false;
     };
-    text.lines()
-        .any(|line| line.trim() == format!("conf-dir={DNSMASQ_CONF_DIR}"))
-        && Path::new(DNSMASQ_CONF_DIR).is_dir()
+    if dir_part.trim().trim_end_matches('/') != target {
+        return false;
+    }
+    let filters: Vec<&str> = parts.map(str::trim).filter(|s| !s.is_empty()).collect();
+    if filters.is_empty() {
+        return true;
+    }
+    let has_include_glob = filters.iter().any(|f| f.starts_with('*'));
+    if has_include_glob {
+        filters.iter().any(|f| *f == "*.conf" || *f == "*")
+    } else {
+        !filters.iter().any(|f| *f == ".conf")
+    }
+}
+
+fn conf_has_dir(text: &str, target_dir: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            return false;
+        };
+        key.trim() == "conf-dir" && conf_dir_value_matches(val.trim(), target_dir)
+    })
+}
+
+fn append_conf_dir_line(orig: &str, target_dir: &str) -> String {
+    if conf_has_dir(orig, target_dir) {
+        return orig.to_owned();
+    }
+    let mut out = orig.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("conf-dir={target_dir}\n"));
+    out
+}
+
+fn extract_conf_file_from_args(args: &[String]) -> Option<String> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-C" || arg == "--conf-file" {
+            if let Some(next) = args.get(i + 1)
+                && !next.is_empty()
+                && next != "-"
+            {
+                return Some(next.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--conf-file=") {
+            if !rest.is_empty() && rest != "-" {
+                return Some(rest.to_owned());
+            }
+        } else if let Some(rest) = arg.strip_prefix("-C") {
+            if !rest.is_empty() && rest != "-" {
+                return Some(rest.to_owned());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn argv_has_conf_dir(args: &[String], target_dir: &str) -> bool {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-7" || arg == "--conf-dir" {
+            if let Some(next) = args.get(i + 1)
+                && conf_dir_value_matches(next, target_dir)
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--conf-dir=") {
+            if conf_dir_value_matches(rest, target_dir) {
+                return true;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-7") {
+            if conf_dir_value_matches(rest, target_dir) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn detect_dnsmasq_conf_path() -> Option<PathBuf> {
+    if let Some((_, _, args)) = find_main_dnsmasq()
+        && let Some(conf) = extract_conf_file_from_args(&args)
+        && Path::new(&conf).is_file()
+    {
+        return Some(PathBuf::from(conf));
+    }
+    if Path::new(DNSMASQ_MAIN_CONF).is_file() {
+        return Some(PathBuf::from(DNSMASQ_MAIN_CONF));
+    }
+    None
+}
+
+fn dnsmasq_binary_exists() -> bool {
+    Path::new("/usr/bin/dnsmasq").exists()
+        || Path::new("/usr/sbin/dnsmasq").exists()
+        || find_main_dnsmasq().is_some()
+}
+
+pub(crate) fn dnsmasq_conf_dir_active() -> bool {
+    if !Path::new(DNSMASQ_CONF_DIR).is_dir() {
+        return false;
+    }
+    if let Some((_, _, args)) = find_main_dnsmasq()
+        && argv_has_conf_dir(&args, DNSMASQ_CONF_DIR)
+    {
+        return true;
+    }
+    let Some(conf_path) = detect_dnsmasq_conf_path() else {
+        return false;
+    };
+    fs::read_to_string(&conf_path)
+        .map(|text| conf_has_dir(&text, DNSMASQ_CONF_DIR))
+        .unwrap_or(false)
+}
+
+pub fn dnsmasq_supported() -> bool {
+    if !dnsmasq_binary_exists() {
+        return false;
+    }
+    if dnsmasq_conf_dir_active() {
+        return true;
+    }
+    if let Some(conf_path) = detect_dnsmasq_conf_path()
+        && fs::OpenOptions::new().append(true).open(&conf_path).is_ok()
+    {
+        return true;
+    }
+    find_main_dnsmasq().is_some()
+}
+
+/// Ensure `/tmp/dnsmasq.d` exists and the active dnsmasq config includes
+/// `conf-dir=/tmp/dnsmasq.d` (falling back to `--conf-dir=/tmp/dnsmasq.d` on
+/// restart argv if the main config file is read-only or absent).
+/// Returns `Ok(true)` when the config or launch mode changed and dnsmasq MUST
+/// be restarted (rather than only SIGHUP'd) to pick up `conf-dir`.
+pub(crate) fn ensure_dnsmasq_conf_dir() -> Result<bool, String> {
+    fs::create_dir_all(DNSMASQ_CONF_DIR)
+        .map_err(|e| format!("创建 {DNSMASQ_CONF_DIR} 失败: {e}"))?;
+    let _ = fs::set_permissions(DNSMASQ_CONF_DIR, fs::Permissions::from_mode(0o755));
+
+    let running = find_main_dnsmasq();
+    if let Some((_, _, ref args)) = running
+        && argv_has_conf_dir(args, DNSMASQ_CONF_DIR)
+    {
+        return Ok(false);
+    }
+
+    if let Some(conf_path) = detect_dnsmasq_conf_path() {
+        let orig_bytes =
+            fs::read(&conf_path).map_err(|e| format!("读取 {} 失败: {e}", conf_path.display()))?;
+        let orig_text = String::from_utf8_lossy(&orig_bytes);
+        if conf_has_dir(&orig_text, DNSMASQ_CONF_DIR) {
+            return Ok(false);
+        }
+        let updated = append_conf_dir_line(&orig_text, DNSMASQ_CONF_DIR);
+        let mode = fs::metadata(&conf_path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o644);
+        match write_atomic_mode(&conf_path, updated.as_bytes(), mode) {
+            Ok(()) => {
+                if let Err(err) = test_dnsmasq_config_path(&conf_path, false) {
+                    let _ = write_atomic_mode(&conf_path, &orig_bytes, mode);
+                    return Err(err);
+                }
+                return Ok(true);
+            }
+            Err(write_err) => {
+                if running.is_some() {
+                    // Main config file may live on read-only squashfs; restart
+                    // will attach `--conf-dir=/tmp/dnsmasq.d` on argv instead.
+                    return Ok(true);
+                }
+                return Err(format!(
+                    "写入 {} 添加 conf-dir 失败: {write_err}",
+                    conf_path.display()
+                ));
+            }
+        }
+    }
+
+    if running.is_some() {
+        return Ok(true);
+    }
+    Err("未检测到可用的 dnsmasq 配置文件".into())
 }
 
 fn write_atomic_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
@@ -827,8 +1026,9 @@ fn proc_start_ticks(pid: u32) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
-fn find_main_dnsmasq() -> Option<(u32, u64, Vec<String>)> {
+pub(crate) fn find_main_dnsmasq() -> Option<(u32, u64, Vec<String>)> {
     let entries = fs::read_dir("/proc").ok()?;
+    let mut best: Option<(u8, u32, u64, Vec<String>)> = None;
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -854,15 +1054,27 @@ fn find_main_dnsmasq() -> Option<(u32, u64, Vec<String>)> {
         if !is_dnsmasq {
             continue;
         }
-        if args
-            .windows(2)
-            .any(|w| w[0] == "-C" && w[1] == DNSMASQ_MAIN_CONF)
-        {
-            let ticks = proc_start_ticks(pid)?;
-            return Some((pid, ticks, args));
+        let Some(ticks) = proc_start_ticks(pid) else {
+            continue;
+        };
+        let conf_arg = extract_conf_file_from_args(&args);
+        let is_guest = args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("guest"));
+        let prio = match conf_arg.as_deref() {
+            Some(DNSMASQ_MAIN_CONF) => 3,
+            Some(_) if !is_guest => 2,
+            None if !is_guest => 1,
+            _ => 0,
+        };
+        if best.as_ref().is_none_or(|(bp, _, _, _)| prio > *bp) {
+            best = Some((prio, pid, ticks, args));
+            if prio == 3 {
+                break;
+            }
         }
     }
-    None
+    best.map(|(_, pid, ticks, args)| (pid, ticks, args))
 }
 
 fn dnsmasq_binary() -> String {
@@ -875,9 +1087,14 @@ fn dnsmasq_binary() -> String {
     }
 }
 
-fn test_dnsmasq_config() -> Result<(), String> {
-    let output = Command::new(dnsmasq_binary())
-        .args(["--test", "-C", DNSMASQ_MAIN_CONF])
+fn test_dnsmasq_config_path(conf_path: &Path, extra_conf_dir: bool) -> Result<(), String> {
+    let mut cmd = Command::new(dnsmasq_binary());
+    cmd.args(["--test", "-C"]);
+    cmd.arg(conf_path);
+    if extra_conf_dir {
+        cmd.arg(format!("--conf-dir={DNSMASQ_CONF_DIR}"));
+    }
+    let output = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -893,6 +1110,42 @@ fn test_dnsmasq_config() -> Result<(), String> {
             err
         })
     }
+}
+
+pub(crate) fn test_dnsmasq_config() -> Result<(), String> {
+    if let Some(conf_path) = detect_dnsmasq_conf_path() {
+        let has_dir = fs::read_to_string(&conf_path)
+            .map(|t| conf_has_dir(&t, DNSMASQ_CONF_DIR))
+            .unwrap_or(false);
+        return test_dnsmasq_config_path(&conf_path, !has_dir);
+    }
+    if let Some((_, _, args)) = find_main_dnsmasq() {
+        let mut cmd = Command::new(dnsmasq_binary());
+        cmd.arg("--test");
+        for a in args.iter().skip(1) {
+            cmd.arg(a);
+        }
+        if !argv_has_conf_dir(&args, DNSMASQ_CONF_DIR) {
+            cmd.arg(format!("--conf-dir={DNSMASQ_CONF_DIR}"));
+        }
+        let output = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("dnsmasq --test failed to run: {e}"))?;
+        return if output.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(if err.is_empty() {
+                "dnsmasq config syntax test failed".into()
+            } else {
+                err
+            })
+        };
+    }
+    test_dnsmasq_config_path(Path::new(DNSMASQ_MAIN_CONF), false)
 }
 
 /// Move a spawned dnsmasq PID back into the OEM `rcS-zte-server.service` cgroup (if present)
@@ -915,12 +1168,13 @@ pub(crate) fn reload_dnsmasq_conf() -> Result<(), String> {
     if !dnsmasq_supported() {
         return Ok(());
     }
+    let _ = ensure_dnsmasq_conf_dir()?;
     test_dnsmasq_config()?;
     let mut dummy = None;
     reload_or_restart_dnsmasq(&mut dummy, true, false).map(|_| ())
 }
 
-fn reload_or_restart_dnsmasq(
+pub(crate) fn reload_or_restart_dnsmasq(
     loaded: &mut Option<(u32, u64)>,
     conf_changed: bool,
     hosts_changed: bool,
@@ -931,7 +1185,7 @@ fn reload_or_restart_dnsmasq(
             if !hosts_changed {
                 return Ok("noop");
             }
-            // Only `addn-hosts` changed and running dnsmasq already loaded our conf-dir file.
+            // Only `addn-hosts` / `dhcp-hostsfile` changed and running dnsmasq already loaded our conf-dir file.
             let rc = unsafe { libc::kill(*pid as libc::pid_t, libc::SIGHUP) };
             if rc == 0 {
                 return Ok("sighup");
@@ -939,7 +1193,13 @@ fn reload_or_restart_dnsmasq(
         }
     }
 
-    let (old_identity, restart_args) = match existing {
+    let conf_path = detect_dnsmasq_conf_path();
+    let conf_has_our_dir = conf_path
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .is_some_and(|t| conf_has_dir(&t, DNSMASQ_CONF_DIR));
+
+    let (old_identity, mut restart_args) = match existing {
         Some((pid, ticks, args)) => {
             let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -960,34 +1220,46 @@ fn reload_or_restart_dnsmasq(
                     "-c".into(),
                     "300".into(),
                     "-C".into(),
-                    DNSMASQ_MAIN_CONF.into(),
+                    conf_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| DNSMASQ_MAIN_CONF.into()),
                     "-z".into(),
                 ]
             };
             (Some((pid, ticks)), rargs)
         }
         None => {
-            if !Path::new(DNSMASQ_MAIN_CONF).exists() {
+            let Some(cp) = conf_path.as_ref() else {
                 *loaded = None;
                 return Ok("noop");
-            }
+            };
             (
                 None,
                 vec![
                     "-c".into(),
                     "300".into(),
                     "-C".into(),
-                    DNSMASQ_MAIN_CONF.into(),
+                    cp.to_string_lossy().into_owned(),
                     "-z".into(),
                 ],
             )
         }
     };
 
+    if !conf_has_our_dir {
+        let mut fake_argv = vec!["dnsmasq".to_owned()];
+        fake_argv.extend(restart_args.iter().cloned());
+        if !argv_has_conf_dir(&fake_argv, DNSMASQ_CONF_DIR) {
+            restart_args.push(format!("--conf-dir={DNSMASQ_CONF_DIR}"));
+        }
+    }
+
     // OEM watchdog (`zte_topsw_router`) may have already respawned a fresh dnsmasq right after
-    // our SIGTERM. If a new PID is already up, it has already loaded the updated conf-dir file!
-    if let Some((new_pid, new_ticks, _)) = find_main_dnsmasq()
+    // our SIGTERM. If a new PID is already up and its config/argv loads conf-dir, adopt it!
+    if let Some((new_pid, new_ticks, new_args)) = find_main_dnsmasq()
         && Some((new_pid, new_ticks)) != old_identity
+        && (conf_has_our_dir || argv_has_conf_dir(&new_args, DNSMASQ_CONF_DIR))
     {
         *loaded = Some((new_pid, new_ticks));
         return Ok("restart");
@@ -1631,7 +1903,7 @@ impl Store {
         if !self.config.enabled {
             return true;
         }
-        if !dnsmasq_supported() {
+        if !dnsmasq_supported() || !dnsmasq_conf_dir_active() {
             return false;
         }
         let needs_hosts =
@@ -1664,6 +1936,14 @@ impl Store {
             return Ok("noop");
         }
 
+        let injected_conf_dir = match ensure_dnsmasq_conf_dir() {
+            Ok(injected) => injected,
+            Err(err) => {
+                self.last_apply_error = err.clone();
+                return Err(err);
+            }
+        };
+
         let hosts_body = self.compiled.render_hosts_file();
         let include_hosts = !hosts_body.is_empty();
         let conf_body = self
@@ -1672,7 +1952,7 @@ impl Store {
 
         let prev_conf = fs::read(conf_path).ok();
         let prev_hosts = fs::read(hosts_path).ok();
-        let conf_changed = prev_conf.as_deref() != Some(conf_body.as_bytes());
+        let conf_changed = injected_conf_dir || prev_conf.as_deref() != Some(conf_body.as_bytes());
         let hosts_changed = if include_hosts {
             prev_hosts.as_deref() != Some(hosts_body.as_bytes())
         } else {
@@ -1739,9 +2019,10 @@ impl Store {
         }
         let needs_hosts =
             !self.compiled.block_exact.is_empty() || !self.compiled.custom_hosts.is_empty();
+        let conf_dir_missing = !dnsmasq_conf_dir_active();
         let conf_missing = !Path::new(RUNTIME_CONF_PATH).exists();
         let hosts_missing = needs_hosts && !Path::new(RUNTIME_HOSTS_PATH).exists();
-        if conf_missing || hosts_missing {
+        if conf_dir_missing || conf_missing || hosts_missing {
             let _ = self.apply_runtime();
             return;
         }
@@ -1754,7 +2035,7 @@ impl Store {
                 }
             }
             None => {
-                // dnsmasq is not running while /tmp/dnsmasq.conf exists: revive it.
+                // dnsmasq is not running while dnsmasq.conf exists: revive it.
                 let _ = reload_or_restart_dnsmasq(&mut self.loaded_dnsmasq, true, false);
             }
         }
@@ -2122,5 +2403,36 @@ plain.ad.io
         assert_eq!(reloaded.check_domain("sub-host.test")["action"], "blocked");
         assert_eq!(reloaded.check_domain("ads.test")["action"], "blocked");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn matches_and_appends_dnsmasq_conf_dir_flexibly() {
+        assert!(conf_has_dir("conf-dir=/tmp/dnsmasq.d\n", "/tmp/dnsmasq.d"));
+        assert!(conf_has_dir("conf-dir=/tmp/dnsmasq.d/\n", "/tmp/dnsmasq.d"));
+        assert!(conf_has_dir("conf-dir = /tmp/dnsmasq.d,*.conf\n", "/tmp/dnsmasq.d"));
+        assert!(conf_has_dir("conf-dir=/tmp/dnsmasq.d,.bak,.tmp\n", "/tmp/dnsmasq.d"));
+        assert!(!conf_has_dir("# conf-dir=/tmp/dnsmasq.d\n", "/tmp/dnsmasq.d"));
+        assert!(!conf_has_dir("conf-dir=/tmp/dnsmasq.d,*.other\n", "/tmp/dnsmasq.d"));
+        assert!(!conf_has_dir("conf-dir=/tmp/dnsmasq.d,.conf\n", "/tmp/dnsmasq.d"));
+        assert!(!conf_has_dir("port=53\ndhcp-range=192.168.0.100,192.168.0.200\n", "/tmp/dnsmasq.d"));
+
+        let added = append_conf_dir_line("port=53", "/tmp/dnsmasq.d");
+        assert_eq!(added, "port=53\nconf-dir=/tmp/dnsmasq.d\n");
+        assert_eq!(append_conf_dir_line(&added, "/tmp/dnsmasq.d"), added);
+
+        let args1: Vec<String> = vec!["dnsmasq", "-c", "300", "-C", "/tmp/dnsmasq.conf", "-z"]
+            .into_iter().map(String::from).collect();
+        assert_eq!(extract_conf_file_from_args(&args1).as_deref(), Some("/tmp/dnsmasq.conf"));
+        assert!(!argv_has_conf_dir(&args1, "/tmp/dnsmasq.d"));
+
+        let args2: Vec<String> = vec!["dnsmasq", "--conf-file=/var/run/dnsmasq.conf", "--conf-dir=/tmp/dnsmasq.d,*.conf"]
+            .into_iter().map(String::from).collect();
+        assert_eq!(extract_conf_file_from_args(&args2).as_deref(), Some("/var/run/dnsmasq.conf"));
+        assert!(argv_has_conf_dir(&args2, "/tmp/dnsmasq.d"));
+
+        let args3: Vec<String> = vec!["dnsmasq", "-C/etc/dnsmasq.conf", "-7", "/tmp/dnsmasq.d/"]
+            .into_iter().map(String::from).collect();
+        assert_eq!(extract_conf_file_from_args(&args3).as_deref(), Some("/etc/dnsmasq.conf"));
+        assert!(argv_has_conf_dir(&args3, "/tmp/dnsmasq.d"));
     }
 }
