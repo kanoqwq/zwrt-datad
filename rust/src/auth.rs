@@ -53,6 +53,11 @@ impl Sessions {
         });
         Ok((token, expires_at))
     }
+
+    pub fn revoke_all_and_issue(&mut self) -> std::io::Result<(String, u64)> {
+        self.0.clear();
+        self.issue()
+    }
 }
 
 pub async fn verify_password(username: &str, password: &str) -> bool {

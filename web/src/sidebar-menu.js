@@ -4,6 +4,7 @@ export const DEFAULT_SIDEBAR_PINS = ["signal", "efs", "nv"];
 
 export const PINNABLE_PAGE_IDS = new Set([
   "wifi",
+  "repeater",
   "clients",
   "cellular",
   "apn",
@@ -13,6 +14,7 @@ export const PINNABLE_PAGE_IDS = new Set([
   "usage",
   "device",
   "battery",
+  "powerbank",
   "forward",
   "tasks",
   "activity",
@@ -23,6 +25,7 @@ export const PINNABLE_PAGE_IDS = new Set([
   "nv",
   "nms",
   "oem",
+  "password",
   "devui",
   "signal",
 ]);

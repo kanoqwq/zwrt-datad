@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Group,
+  PasswordInput,
   Progress,
   Select,
   Stack,
@@ -11,13 +12,19 @@ import {
   Text,
   Textarea,
 } from "@mantine/core";
-import { Download, Shield, Terminal as TerminalIcon } from "lucide-react";
+import {
+  Download,
+  KeyRound,
+  Shield,
+  Terminal as TerminalIcon,
+} from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { lines, secureUrl } from "../management-models.js";
 import { changed } from "../settings-models.js";
 import { formatBytes } from "../core.js";
+import { createLoginPreferences } from "../login-preferences.js";
 import {
   useDirtyGuard,
   useOperation,
@@ -384,6 +391,182 @@ export function OemPage() {
           </Stack>
         </Panel>
       </LoadState>
+    </Stack>
+  );
+}
+const ZTE_PASSWORD_RE = /^[0-9a-zA-Z!#$*+,\-.%:=?@[\]^_{|}~]{1,32}$/;
+
+function passwordStrength(pw) {
+  if (!pw) return { score: 0, label: "", color: "gray" };
+  let types = 0;
+  if (/[a-z]/.test(pw)) types++;
+  if (/[A-Z]/.test(pw)) types++;
+  if (/[0-9]/.test(pw)) types++;
+  if (/[^0-9a-zA-Z]/.test(pw)) types++;
+  if (pw.length < 6) return { score: 25, label: "较弱", color: "red" };
+  if (pw.length >= 10 && types >= 3) return { score: 100, label: "强", color: "teal" };
+  if (pw.length >= 8 && types >= 2) return { score: 70, label: "中等", color: "blue" };
+  return { score: 45, label: "一般", color: "orange" };
+}
+
+export function PasswordPage() {
+  const api = usePageApi(),
+    { api: client, navigate } = useServices(),
+    op = useOperation(),
+    [currentPassword, setCurrentPassword] = useState(""),
+    [newPassword, setNewPassword] = useState(""),
+    [confirmPassword, setConfirmPassword] = useState("");
+
+  const dirty = !!(currentPassword || newPassword || confirmPassword);
+  useDirtyGuard(dirty);
+
+  const newInvalid = !!newPassword && !ZTE_PASSWORD_RE.test(newPassword);
+  const sameAsOld = !!newPassword && !!currentPassword && newPassword === currentPassword;
+  const mismatch = !!confirmPassword && confirmPassword !== newPassword;
+  const strength = passwordStrength(newPassword);
+  const canSubmit =
+    !op.busy &&
+    !!currentPassword &&
+    !!newPassword &&
+    !!confirmPassword &&
+    !newInvalid &&
+    !sameAsOld &&
+    !mismatch;
+
+  async function submit(e) {
+    e?.preventDefault();
+    if (!canSubmit) return;
+    await op.run(
+      async () => {
+        const res = await api.request("/auth/password", {
+          method: "POST",
+          body: {
+            current_password: currentPassword,
+            new_password: newPassword,
+          },
+        });
+        if (res && typeof res.access_token === "string" && res.access_token) {
+          client.token = res.access_token;
+        }
+        try {
+          const prefs = createLoginPreferences(client.base);
+          const saved = prefs.read();
+          if (saved) {
+            prefs.save(saved.user || "admin", newPassword, !!saved.automatic);
+          }
+        } catch {
+          // Ignore browser storage issues
+        }
+        setCurrentPassword("");
+        setNewPassword("");
+        setConfirmPassword("");
+        return res;
+      },
+      {
+        write: true,
+        message: "后台密码已修改，其他浏览器需使用新密码重新登录",
+      },
+    );
+  }
+
+  return (
+    <Stack>
+      <Panel title="修改后台密码" icon={KeyRound}>
+        <form onSubmit={submit}>
+          <Stack maw={460} gap="md">
+            <PasswordInput
+              label="当前密码"
+              placeholder="请输入当前管理员密码"
+              value={currentPassword}
+              disabled={op.busy}
+              autoComplete="current-password"
+              onChange={(e) => setCurrentPassword(e.currentTarget.value)}
+            />
+            <Stack gap={6}>
+              <PasswordInput
+                label="新密码"
+                placeholder="1–32 位字母、数字或常用符号"
+                value={newPassword}
+                disabled={op.busy}
+                autoComplete="new-password"
+                error={
+                  newInvalid
+                    ? "仅支持 1–32 位英文字母、数字及 !#$*+,-.%:=?@[]^_{|}~"
+                    : sameAsOld
+                      ? "新密码不能与当前密码相同"
+                      : undefined
+                }
+                onChange={(e) => setNewPassword(e.currentTarget.value)}
+              />
+              {newPassword && !newInvalid && (
+                <Group gap="xs" align="center">
+                  <Progress
+                    value={strength.score}
+                    color={strength.color}
+                    size="xs"
+                    radius="xl"
+                    style={{ flex: 1 }}
+                  />
+                  <Text size="xs" c={strength.color} fw={500}>
+                    强度：{strength.label}
+                  </Text>
+                </Group>
+              )}
+            </Stack>
+            <PasswordInput
+              label="确认新密码"
+              placeholder="请再次输入新密码"
+              value={confirmPassword}
+              disabled={op.busy}
+              autoComplete="new-password"
+              error={mismatch ? "两次输入的新密码不一致" : undefined}
+              onChange={(e) => setConfirmPassword(e.currentTarget.value)}
+            />
+            {op.error && (
+              <Alert color="red" variant="light">
+                <Stack gap={6}>
+                  <Text size="sm">{op.error}</Text>
+                  {op.error.includes("避让") && (
+                    <Group>
+                      <Button
+                        size="compact-xs"
+                        variant="light"
+                        color="red"
+                        onClick={() => navigate("oem")}
+                      >
+                        前往官方后台避让
+                      </Button>
+                    </Group>
+                  )}
+                </Stack>
+              </Alert>
+            )}
+            <Group gap="sm">
+              <Button type="submit" loading={op.busy} disabled={!canSubmit}>
+                保存新密码
+              </Button>
+              {dirty && (
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={op.busy}
+                  onClick={() => {
+                    setCurrentPassword("");
+                    setNewPassword("");
+                    setConfirmPassword("");
+                  }}
+                >
+                  清空
+                </Button>
+              )}
+            </Group>
+            <Text size="xs" c="dimmed" lh={1.7}>
+              修改后会同步更新设备官方后台与 datad 的 admin
+              登录密码。当前浏览器会自动续签并更新已记住的密码，其他已登录浏览器将被注销。修改前需确保未开启“官方后台避让”。
+            </Text>
+          </Stack>
+        </form>
+      </Panel>
     </Stack>
   );
 }

@@ -36,6 +36,7 @@ import {
   HardDrive,
   History,
   Info,
+  KeyRound,
   Cable,
   MessageSquare,
   Monitor,
@@ -48,8 +49,10 @@ import {
   Shield,
   ShieldBan,
   Terminal,
+  Usb,
   Users,
   Wifi,
+  Repeat,
   X,
   ChartNoAxesCombined,
 } from "lucide-react";
@@ -83,6 +86,7 @@ export const SETTINGS_GROUPS = [
     "网络与连接",
     [
       ["wifi", "热点设置", Wifi],
+      ["repeater", "Wi-Fi 中继", Repeat],
       ["clients", "已连设备", Users],
       ["cellular", "蜂窝网络", Radio],
       ["apn", "APN 管理", Network],
@@ -97,6 +101,7 @@ export const SETTINGS_GROUPS = [
     [
       ["device", "设备信息", Info],
       ["battery", "电池监控与曲线", BatteryCharging],
+      ["powerbank", "USB-A 供电管理", Usb],
       ["forward", "短信转发", MessageSquare],
       ["tasks", "定时任务", FileClock],
       ["activity", "通知与执行记录", History],
@@ -112,6 +117,7 @@ export const SETTINGS_GROUPS = [
       ["nv", "NV 工具", Database],
       ["nms", "NMS 远程管理", Globe],
       ["oem", "官方后台避让", Shield],
+      ["password", "修改后台密码", KeyRound],
       ["devui", "屏幕 UI (DevUI)", Monitor],
       ["signal", "信令分析", Activity],
     ],
@@ -238,9 +244,12 @@ export function SettingsPage() {
   const hasDevui = (connection?.capabilities?.controls ?? []).includes(
     "devui.status",
   );
+  const hasPowerbank = (connection?.capabilities?.controls ?? []).includes(
+    "powerbank.status",
+  );
 
   const visiblePinned = pinnedNav
-    .filter((id) => id !== "devui" || hasDevui)
+    .filter((id) => (id !== "devui" || hasDevui) && (id !== "powerbank" || hasPowerbank))
     .map((id) => SETTINGS_ITEM_BY_ID[id])
     .filter(Boolean);
   const visibleIds = visiblePinned.map((x) => x.id);
@@ -550,7 +559,11 @@ export function SettingsPage() {
           <Panel key={title} title={title} icon={Settings}>
             <Stack gap={3}>
               {items
-                .filter(([id]) => id !== "devui" || hasDevui)
+                .filter(
+                  ([id]) =>
+                    (id !== "devui" || hasDevui) &&
+                    (id !== "powerbank" || hasPowerbank),
+                )
                 .map(([id, label, Icon]) => {
                   const pinned = pinnedNav.includes(id);
                   const pinTip = pinned

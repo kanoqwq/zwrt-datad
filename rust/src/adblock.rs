@@ -909,6 +909,17 @@ fn detach_pid_from_datad_cgroup(pid: u32) {
     }
 }
 
+/// Safely restart dnsmasq after a `/tmp/dnsmasq.d/*.conf` drop-in changes
+/// (used by companion subsystems such as Wi-Fi Repeater DNS forwarding).
+pub(crate) fn reload_dnsmasq_conf() -> Result<(), String> {
+    if !dnsmasq_supported() {
+        return Ok(());
+    }
+    test_dnsmasq_config()?;
+    let mut dummy = None;
+    reload_or_restart_dnsmasq(&mut dummy, true, false).map(|_| ())
+}
+
 fn reload_or_restart_dnsmasq(
     loaded: &mut Option<(u32, u64)>,
     conf_changed: bool,

@@ -251,6 +251,47 @@ pub const READ_ACTIONS: &[&str] = &[
     "neighbor.status",
 ];
 
+/// Match the official ZTE U50 Pro WebUI `password_check` validator:
+/// 1..=32 ASCII characters from `[0-9a-zA-Z!#$*+,\-.%:=?@\[\]^_{|}~]`.
+pub fn valid_admin_password(password: &str) -> bool {
+    !password.is_empty()
+        && password.len() <= 32
+        && password.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b'-'
+                        | b'.'
+                        | b'%'
+                        | b':'
+                        | b'='
+                        | b'?'
+                        | b'@'
+                        | b'['
+                        | b']'
+                        | b'^'
+                        | b'_'
+                        | b'{'
+                        | b'|'
+                        | b'}'
+                        | b'~'
+                )
+        })
+}
+
+pub enum ChangePasswordError {
+    InvalidCurrent,
+    InvalidNew(String),
+    SameAsCurrent,
+    OemPaused,
+    Failed(String),
+}
+
 /// Verify the original WebUI admin password without creating or replacing
 /// the daemon's OEM cookie session. The root-only cfg value is the same
 /// uppercase SHA-256 used by the firmware's login challenge.
@@ -722,6 +763,64 @@ impl Ctl {
 
     pub async fn oem_access_status(&self) -> Value {
         self.oem.access_status().await
+    }
+
+    pub async fn change_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), ChangePasswordError> {
+        if current_password.is_empty() || current_password.len() > 256 {
+            return Err(ChangePasswordError::InvalidCurrent);
+        }
+        if !valid_admin_password(new_password) {
+            return Err(ChangePasswordError::InvalidNew(
+                "新密码须为 1–32 位字母、数字或常用英文符号（不能含空格、引号、斜杠等字符）"
+                    .into(),
+            ));
+        }
+        if current_password == new_password {
+            return Err(ChangePasswordError::SameAsCurrent);
+        }
+        if !verify_password("admin", current_password).await {
+            return Err(ChangePasswordError::InvalidCurrent);
+        }
+        if self.oem.access_permit().await.is_err() {
+            return Err(ChangePasswordError::OemPaused);
+        }
+        use sha2::{Digest, Sha256};
+        let old_hash = zeroize::Zeroizing::new(format!(
+            "{:X}",
+            Sha256::digest(current_password.as_bytes())
+        ));
+        let new_hash = zeroize::Zeroizing::new(format!(
+            "{:X}",
+            Sha256::digest(new_password.as_bytes())
+        ));
+        let mut params = Map::new();
+        params.insert("oldPassword".into(), Value::String(old_hash.to_string()));
+        params.insert("newPassword".into(), Value::String(new_hash.to_string()));
+        let reply = self
+            .oem
+            .local_write("CHANGE_PASSWORD", &params)
+            .await
+            .map_err(|e| {
+                if e.contains("paused") {
+                    ChangePasswordError::OemPaused
+                } else {
+                    ChangePasswordError::Failed(e)
+                }
+            })?;
+        self.oem.drop_session().await;
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(ChangePasswordError::Failed("官方后台未确认密码修改".into()));
+        }
+        if !verify_password("admin", new_password).await {
+            return Err(ChangePasswordError::Failed(
+                "设备回读校验未通过，请确认密码是否已生效".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Same contract as `state::collect`: always a snapshot. A failed sample

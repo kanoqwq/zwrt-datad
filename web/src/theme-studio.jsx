@@ -43,13 +43,16 @@ export const ACCENT_PRESETS = [
 ];
 
 export const DEFAULT_THEME_PREFS = {
+  colorScheme: "auto", // "auto" | "light" | "dark"
   accent: "#228be6",
   style: "standard", // "standard" | "liquid-glass"
   radius: "md", // "sm" | "md" | "lg" | "xl"
   bgMode: "none", // "none" | "url" | "upload"
   bgUrl: "",
-  bgDataUrl: "",
-  glassOpacity: 68, // 25..95 (%)
+  hasWallpaper: false,
+  wallpaperVersion: 0,
+  bgDataUrl: "", // transient local preview only before migration
+  glassOpacity: 68, // 12..95 (%)
   glassBlur: 18, // 0..32 (px)
   bgBlur: 0, // 0..20 (px)
   bgDim: 16, // 0..70 (%)
@@ -158,91 +161,160 @@ export function generateBrandScale(hex) {
   });
 }
 
-export function loadThemePrefs() {
+export function sanitizeThemePrefs(parsed) {
+  if (!parsed || typeof parsed !== "object") return { ...DEFAULT_THEME_PREFS };
+  return {
+    ...DEFAULT_THEME_PREFS,
+    colorScheme: ["auto", "light", "dark"].includes(parsed.colorScheme)
+      ? parsed.colorScheme
+      : DEFAULT_THEME_PREFS.colorScheme,
+    accent: normalizeHex(parsed.accent) ?? DEFAULT_THEME_PREFS.accent,
+    style: parsed.style === "liquid-glass" ? "liquid-glass" : "standard",
+    radius: ["sm", "md", "lg", "xl"].includes(parsed.radius)
+      ? parsed.radius
+      : DEFAULT_THEME_PREFS.radius,
+    bgMode: ["none", "url", "upload"].includes(parsed.bgMode)
+      ? parsed.bgMode
+      : DEFAULT_THEME_PREFS.bgMode,
+    bgUrl: typeof parsed.bgUrl === "string" ? parsed.bgUrl.slice(0, 1024) : "",
+    hasWallpaper: Boolean(parsed.hasWallpaper),
+    wallpaperVersion: Number(parsed.wallpaperVersion) > 0 ? Number(parsed.wallpaperVersion) : 0,
+    bgDataUrl:
+      typeof parsed.bgDataUrl === "string" &&
+      parsed.bgDataUrl.startsWith("data:image/")
+        ? parsed.bgDataUrl
+        : "",
+    glassOpacity: Math.max(
+      12,
+      Math.min(95, Number(parsed.glassOpacity) || DEFAULT_THEME_PREFS.glassOpacity),
+    ),
+    glassBlur: Math.max(
+      0,
+      Math.min(
+        32,
+        Number.isFinite(Number(parsed.glassBlur))
+          ? Number(parsed.glassBlur)
+          : DEFAULT_THEME_PREFS.glassBlur,
+      ),
+    ),
+    bgBlur: Math.max(
+      0,
+      Math.min(
+        20,
+        Number.isFinite(Number(parsed.bgBlur))
+          ? Number(parsed.bgBlur)
+          : DEFAULT_THEME_PREFS.bgBlur,
+      ),
+    ),
+    bgDim: Math.max(
+      0,
+      Math.min(
+        70,
+        Number.isFinite(Number(parsed.bgDim))
+          ? Number(parsed.bgDim)
+          : DEFAULT_THEME_PREFS.bgDim,
+      ),
+    ),
+    glassSaturate: Math.max(
+      100,
+      Math.min(240, Number(parsed.glassSaturate) || DEFAULT_THEME_PREFS.glassSaturate),
+    ),
+    textBrightness: Math.max(
+      70,
+      Math.min(
+        180,
+        Number.isFinite(Number(parsed.textBrightness))
+          ? Number(parsed.textBrightness)
+          : DEFAULT_THEME_PREFS.textBrightness,
+      ),
+    ),
+  };
+}
+
+export function readLegacyLocalTheme() {
   try {
     const raw = localStorage.getItem(THEME_PREFS_KEY);
-    if (!raw) return { ...DEFAULT_THEME_PREFS };
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return { ...DEFAULT_THEME_PREFS };
-    return {
-      ...DEFAULT_THEME_PREFS,
-      accent: normalizeHex(parsed.accent) ?? DEFAULT_THEME_PREFS.accent,
-      style: parsed.style === "liquid-glass" ? "liquid-glass" : "standard",
-      radius: ["sm", "md", "lg", "xl"].includes(parsed.radius)
-        ? parsed.radius
-        : DEFAULT_THEME_PREFS.radius,
-      bgMode: ["none", "url", "upload"].includes(parsed.bgMode)
-        ? parsed.bgMode
-        : DEFAULT_THEME_PREFS.bgMode,
-      bgUrl: typeof parsed.bgUrl === "string" ? parsed.bgUrl.slice(0, 1024) : "",
-      bgDataUrl:
-        typeof parsed.bgDataUrl === "string" &&
-        parsed.bgDataUrl.startsWith("data:image/")
-          ? parsed.bgDataUrl
-          : "",
-      glassOpacity: Math.max(
-        12,
-        Math.min(95, Number(parsed.glassOpacity) || DEFAULT_THEME_PREFS.glassOpacity),
-      ),
-      glassBlur: Math.max(
-        0,
-        Math.min(
-          32,
-          Number.isFinite(Number(parsed.glassBlur))
-            ? Number(parsed.glassBlur)
-            : DEFAULT_THEME_PREFS.glassBlur,
-        ),
-      ),
-      bgBlur: Math.max(
-        0,
-        Math.min(
-          20,
-          Number.isFinite(Number(parsed.bgBlur))
-            ? Number(parsed.bgBlur)
-            : DEFAULT_THEME_PREFS.bgBlur,
-        ),
-      ),
-      bgDim: Math.max(
-        0,
-        Math.min(
-          70,
-          Number.isFinite(Number(parsed.bgDim))
-            ? Number(parsed.bgDim)
-            : DEFAULT_THEME_PREFS.bgDim,
-        ),
-      ),
-      glassSaturate: Math.max(
-        100,
-        Math.min(240, Number(parsed.glassSaturate) || DEFAULT_THEME_PREFS.glassSaturate),
-      ),
-      textBrightness: Math.max(
-        70,
-        Math.min(
-          180,
-          Number.isFinite(Number(parsed.textBrightness))
-            ? Number(parsed.textBrightness)
-            : DEFAULT_THEME_PREFS.textBrightness,
-        ),
-      ),
-    };
+    const scheme = localStorage.getItem("mantine-color-scheme-value");
+    if (!raw && !scheme) return null;
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (scheme && ["light", "dark", "auto"].includes(scheme) && !parsed.colorScheme) {
+      parsed.colorScheme = scheme;
+    }
+    return sanitizeThemePrefs(parsed);
   } catch {
-    return { ...DEFAULT_THEME_PREFS };
+    return null;
   }
 }
 
-export function saveThemePrefs(prefs) {
+export function clearLegacyLocalTheme() {
   try {
-    localStorage.setItem(THEME_PREFS_KEY, JSON.stringify(prefs));
-    return true;
+    localStorage.removeItem(THEME_PREFS_KEY);
+    localStorage.removeItem("mantine-color-scheme-value");
   } catch {
-    return false;
+    // ignore storage errors
   }
+}
+
+function apiRootUrl() {
+  if (typeof location === "undefined") return new URL("http://localhost/");
+  return new URL("../", new URL("./", location.href));
+}
+
+export function getServerWallpaperUrl(prefs) {
+  if (!prefs?.hasWallpaper || !prefs?.wallpaperVersion) return "";
+  return new URL(
+    `ui-theme/wallpaper?v=${encodeURIComponent(String(prefs.wallpaperVersion))}`,
+    apiRootUrl(),
+  ).href;
+}
+
+export async function fetchServerTheme() {
+  const url = new URL("ui-theme", apiRootUrl());
+  const res = await fetch(url, { cache: "no-store", credentials: "omit" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  return {
+    configured: Boolean(data?.configured),
+    prefs: sanitizeThemePrefs(data),
+  };
+}
+
+export function toServerThemePayload(prefs, extra = {}) {
+  return {
+    colorScheme: prefs.colorScheme || "auto",
+    accent: prefs.accent,
+    style: prefs.style,
+    radius: prefs.radius,
+    bgMode: prefs.bgMode,
+    bgUrl: prefs.bgUrl || "",
+    glassOpacity: prefs.glassOpacity,
+    glassBlur: prefs.glassBlur,
+    bgBlur: prefs.bgBlur,
+    bgDim: prefs.bgDim,
+    glassSaturate: prefs.glassSaturate,
+    textBrightness: prefs.textBrightness,
+    ...extra,
+  };
+}
+
+export function dataUrlToBlob(dataUrl) {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) throw new Error("无效的图片数据");
+  const header = dataUrl.slice(0, comma);
+  const mime = /^data:([^;]+);base64$/i.exec(header)?.[1] || "image/jpeg";
+  const bin = atob(dataUrl.slice(comma + 1));
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
 }
 
 export function hasActiveBackground(prefs) {
   if (!prefs) return false;
   if (prefs.bgMode === "url" && /^https?:\/\//i.test(prefs.bgUrl.trim())) return true;
-  if (prefs.bgMode === "upload" && prefs.bgDataUrl.startsWith("data:image/")) return true;
+  if (prefs.bgMode === "upload") {
+    if (prefs.hasWallpaper && prefs.wallpaperVersion > 0) return true;
+    if (prefs.bgDataUrl?.startsWith("data:image/")) return true;
+  }
   return false;
 }
 
@@ -285,9 +357,17 @@ export function applyThemePrefsToDom(prefs) {
   const alpha = (prefs.glassOpacity / 100).toFixed(2);
   const sidebarAlpha = Math.min(0.94, prefs.glassOpacity / 100 + (liquid ? 0.04 : 0.06)).toFixed(2);
   const headerAlpha = Math.min(0.92, prefs.glassOpacity / 100 + (liquid ? 0.02 : 0.04)).toFixed(2);
+  const overlayAlpha = Math.min(0.74, Math.max(0.42, prefs.glassOpacity / 100 + 0.14)).toFixed(2);
+  const overlayBlur = Math.max(20, prefs.glassBlur + 8);
+  const chromeBlur = prefs.glassBlur + 4;
+  const overlaySaturate = Math.max(185, prefs.glassSaturate);
   root.style.setProperty("--glass-alpha", alpha);
   root.style.setProperty("--glass-sidebar-alpha", sidebarAlpha);
   root.style.setProperty("--glass-header-alpha", headerAlpha);
+  root.style.setProperty("--glass-overlay-alpha", overlayAlpha);
+  root.style.setProperty("--glass-overlay-blur", `${overlayBlur}px`);
+  root.style.setProperty("--glass-chrome-blur", `${chromeBlur}px`);
+  root.style.setProperty("--glass-overlay-saturate", `${overlaySaturate}%`);
   root.style.setProperty("--glass-blur", `${prefs.glassBlur}px`);
   root.style.setProperty("--glass-saturate", `${prefs.glassSaturate}%`);
   root.style.setProperty("--bg-blur", `${prefs.bgBlur}px`);
@@ -385,8 +465,13 @@ export function ThemeBackdrop({ prefs }) {
   if (prefs.bgMode === "url" && /^https?:\/\//i.test(prefs.bgUrl.trim())) {
     const safeUrl = prefs.bgUrl.trim().replace(/["'()\\\n\r]/g, "");
     bgImage = `url("${safeUrl}")`;
-  } else if (prefs.bgMode === "upload" && prefs.bgDataUrl.startsWith("data:image/")) {
-    bgImage = `url("${prefs.bgDataUrl}")`;
+  } else if (prefs.bgMode === "upload") {
+    const serverUrl = getServerWallpaperUrl(prefs);
+    if (serverUrl) {
+      bgImage = `url("${serverUrl}")`;
+    } else if (prefs.bgDataUrl?.startsWith("data:image/")) {
+      bgImage = `url("${prefs.bgDataUrl}")`;
+    }
   }
   if (!bgImage) return null;
 
@@ -405,7 +490,7 @@ export function ThemeBackdrop({ prefs }) {
   );
 }
 
-function compressImageFile(file) {
+function compressImageToBlob(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error("读取图片失败"));
@@ -413,7 +498,7 @@ function compressImageFile(file) {
       const img = new window.Image();
       img.onerror = () => reject(new Error("图片格式不支持"));
       img.onload = () => {
-        const maxSide = 1600;
+        const maxSide = 1920;
         const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
         const w = Math.max(1, Math.round(img.width * scale));
         const h = Math.max(1, Math.round(img.height * scale));
@@ -422,12 +507,17 @@ function compressImageFile(file) {
         canvas.height = h;
         const ctx = canvas.getContext("2d");
         ctx.drawImage(img, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
-        if (dataUrl.length > 2.6 * 1024 * 1024) {
-          resolve(canvas.toDataURL("image/jpeg", 0.62));
-        } else {
-          resolve(dataUrl);
-        }
+        const encode = (quality) =>
+          new Promise((res, rej) =>
+            canvas.toBlob(
+              (b) => (b ? res(b) : rej(new Error("图片压缩失败"))),
+              "image/jpeg",
+              quality,
+            ),
+          );
+        encode(0.86)
+          .then((b) => (b.size > 2.4 * 1024 * 1024 ? encode(0.72) : b))
+          .then(resolve, reject);
       };
       img.src = String(reader.result || "");
     };
@@ -469,7 +559,10 @@ export function ThemeStudioDrawer({
   onClose,
   prefs,
   onChange,
+  onUploadWallpaper,
+  onClearWallpaper,
   onReset,
+  canSave = false,
   isDark = false,
 }) {
   const [hexDraft, setHexDraft] = useState(prefs.accent);
@@ -486,6 +579,7 @@ export function ThemeStudioDrawer({
   }, [prefs.bgUrl]);
 
   const glassOn = useMemo(() => isGlassActive(prefs), [prefs]);
+  const wallpaperPreview = getServerWallpaperUrl(prefs) || prefs.bgDataUrl || "";
 
   function patch(partial) {
     onChange({ ...prefs, ...partial });
@@ -499,18 +593,17 @@ export function ThemeStudioDrawer({
       notify("请选择图片文件（JPG / PNG / WebP）", true);
       return;
     }
+    if (!canSave || !onUploadWallpaper) {
+      notify("请先登录设备后再上传壁纸到服务器", true);
+      return;
+    }
     setUploading(true);
     try {
-      const dataUrl = await compressImageFile(file);
-      const next = { ...prefs, bgMode: "upload", bgDataUrl: dataUrl };
-      if (!saveThemePrefs(next)) {
-        notify("图片体积超出浏览器本地存储上限，请换一张小一点的图片", true);
-        return;
-      }
-      onChange(next);
-      notify("已应用自定义本地背景", false);
+      const blob = await compressImageToBlob(file);
+      await onUploadWallpaper(blob);
+      notify("壁纸已上传并保存到设备，其他浏览器将自动同步", false);
     } catch (err) {
-      notify(err?.message || "加载图片失败", true);
+      notify(err?.message || "上传壁纸失败", true);
     } finally {
       setUploading(false);
     }
@@ -766,30 +859,35 @@ export function ThemeStudioDrawer({
                   onClick={() => fileRef.current?.click()}
                   style={{ flex: 1 }}
                 >
-                  {prefs.bgDataUrl ? "更换本地图片" : "选择本地背景图"}
+                  {wallpaperPreview ? "更换壁纸图片" : "上传壁纸到设备"}
                 </Button>
-                {prefs.bgDataUrl && (
-                  <Tooltip label="清除本地图片">
+                {wallpaperPreview && (
+                  <Tooltip label="清除已上传壁纸">
                     <ActionIcon
                       size="md"
                       variant="subtle"
                       color="red"
-                      aria-label="清除本地图片"
-                      onClick={() => patch({ bgDataUrl: "", bgMode: "none" })}
+                      aria-label="清除已上传壁纸"
+                      onClick={() => {
+                        if (onClearWallpaper) onClearWallpaper();
+                        else patch({ bgDataUrl: "", hasWallpaper: false, wallpaperVersion: 0, bgMode: "none" });
+                      }}
                     >
                       <Trash2 size={14} />
                     </ActionIcon>
                   </Tooltip>
                 )}
               </Group>
-              {prefs.bgDataUrl && (
+              {wallpaperPreview && (
                 <div
                   className="wallpaper-upload-preview"
-                  style={{ backgroundImage: `url("${prefs.bgDataUrl}")` }}
+                  style={{ backgroundImage: `url("${wallpaperPreview}")` }}
                 />
               )}
               <Text size="11px" c="dimmed">
-                图片自动在浏览器端压缩并保存在本地，不占用路由器存储。
+                {canSave
+                  ? "主题、日夜模式与壁纸统一保存在设备端（/cache），换手机或浏览器自动同步。"
+                  : "当前为登录前预览，登录后即可将主题与壁纸保存到设备端。"}
               </Text>
             </Stack>
           )}

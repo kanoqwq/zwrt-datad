@@ -42,15 +42,18 @@ mod u50_diag;
 mod u50_oem;
 mod u50_oem_ids;
 mod u50_panel;
+mod u50_powerbank;
 mod u50_qos;
 mod u50_root;
 mod u50_signal;
 mod u50_sys;
+mod ui_theme;
 mod usb;
 #[cfg(feature = "web-ui")]
 mod web_ui;
 mod webshell;
 mod wifi;
+mod wifi_repeater;
 
 use anyhow::Result;
 use clap::Parser;

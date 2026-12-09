@@ -301,12 +301,19 @@ textarea {
   color: var(--accent, var(--mantine-color-brand-5));
 }
 .network-mini-label {
-  font-size: 10px;
-  color: var(--accent, var(--mantine-color-brand-5));
-  background: rgba(var(--accent-rgb, 34, 139, 230), 0.12);
-  padding: 2px 5px;
-  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mantine-color-brand-8, var(--accent-deep, #1c7ed6));
+  background: rgba(var(--accent-rgb, 34, 139, 230), 0.14);
+  border: 1px solid rgba(var(--accent-rgb, 34, 139, 230), 0.28);
+  padding: 2px 7px;
+  border-radius: 6px;
   white-space: nowrap;
+}
+[data-mantine-color-scheme="dark"] .network-mini-label {
+  color: color-mix(in srgb, var(--mantine-color-brand-2, #a5d8ff) 72%, #ffffff);
+  background: rgba(var(--accent-rgb, 34, 139, 230), 0.24);
+  border-color: rgba(var(--accent-rgb, 34, 139, 230), 0.45);
 }
 .overview-page .panel {
   padding: 16px;
@@ -1178,7 +1185,25 @@ button.overview-summary-tile:focus-visible {
     background-position: -100% 0;
   }
 }
-.page-skeleton {
+/* Apply workspace-enter & page-switch fade directly on leaf glass surfaces instead of wrappers,
+   so neither .workspace-stage nor .page-stage ever creates a CSS Backdrop Root (opacity < 1)
+   that blanks backdrop-filter on .app-sidebar, .app-header, or content panels */
+.workspace-stage[data-ws-anim="1"] .app-sidebar,
+.workspace-stage[data-ws-anim="1"] .app-header,
+.workspace-stage[data-ws-anim="1"] .traffic-alert-banner,
+.workspace-stage[data-ws-anim="1"] .workspace-footer {
+  opacity: var(--ws-o, 1);
+}
+.page-stage[data-stage-anim="1"] > :not(:has(.panel, .overview-metrics, .overview-summary, .mantine-Alert-root)),
+.page-stage[data-stage-anim="1"] .panel,
+.page-stage[data-stage-anim="1"] .overview-metrics,
+.page-stage[data-stage-anim="1"] .overview-summary,
+.page-stage[data-stage-anim="1"] .mantine-Alert-root:not(.panel .mantine-Alert-root),
+.page-stage[data-stage-anim="1"] > .mantine-Stack-root > :not(.panel):not(.overview-metrics):not(.overview-summary):not(.mantine-Alert-root):not(:has(.panel, .overview-metrics, .overview-summary, .mantine-Alert-root)) {
+  opacity: var(--stage-o, 1);
+  transform: translateY(calc(var(--stage-y, 0) * 1px));
+}
+.page-skeleton .skeleton-panel {
   animation: page-skeleton-enter 180ms ease-out both;
 }
 .skeleton-panel {
@@ -1456,6 +1481,8 @@ button.overview-summary-tile:focus-visible {
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
+  contain: strict;
+  transform: translateZ(0);
 }
 .theme-backdrop-media {
   position: absolute;
@@ -1495,6 +1522,19 @@ button.overview-summary-tile:focus-visible {
   --glass-divider: rgba(15, 23, 42, 0.08);
   --glass-shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.80);
+  /* Global translucent control & border tokens so zero Mantine or custom sub-cards stay opaque */
+  --stroke: var(--glass-divider);
+  --control-bg: rgba(var(--glass-hover-rgb), 0.06);
+  --control-hover: rgba(var(--glass-hover-rgb), 0.11);
+  --control-border: var(--glass-border);
+  --control-muted-bg: rgba(var(--glass-hover-rgb), 0.07);
+  --inactive-bg: rgba(var(--glass-hover-rgb), 0.055);
+  --inactive-border: var(--glass-divider);
+  --mantine-color-default: rgba(var(--glass-hover-rgb), 0.065);
+  --mantine-color-default-hover: rgba(var(--glass-hover-rgb), 0.12);
+  --mantine-color-default-border: var(--glass-border);
+  --mantine-color-disabled: rgba(var(--glass-hover-rgb), 0.055);
+  --mantine-color-disabled-border: var(--glass-divider);
   /* Replace Mantine v8 opaque solid *-light fills with translucent tinted glass */
   --mantine-color-brand-light: color-mix(in srgb, var(--mantine-color-brand-6) 14%, transparent);
   --mantine-color-brand-light-hover: color-mix(in srgb, var(--mantine-color-brand-6) 22%, transparent);
@@ -1606,8 +1646,8 @@ button.overview-summary-tile:focus-visible {
 [data-theme-glass="on"] .overview-summary,
 [data-theme-glass="on"] .overview-metrics {
   background: rgba(var(--glass-surface-rgb), var(--glass-alpha, 0.68)) !important;
-  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
   -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
+  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
   border-color: var(--glass-border) !important;
   box-shadow: var(--glass-highlight), var(--glass-shadow);
 }
@@ -1638,15 +1678,19 @@ button.overview-summary-tile:focus-visible {
 }
 [data-theme-glass="on"] .app-header {
   background: rgba(var(--glass-surface-rgb), var(--glass-header-alpha, 0.72)) !important;
-  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
   -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
+  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
   border-bottom-color: rgba(var(--glass-hover-rgb), 0.05) !important;
+  will-change: backdrop-filter;
+  isolation: isolate;
 }
 [data-theme-glass="on"] .app-sidebar {
   background: rgba(var(--glass-sidebar-rgb), var(--glass-sidebar-alpha, 0.74)) !important;
-  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
   -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
+  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
   border-right-color: rgba(var(--glass-hover-rgb), 0.05) !important;
+  will-change: backdrop-filter;
+  isolation: isolate;
 }
 [data-theme-glass="on"] .sidebar-nav-divider {
   border-color: rgba(var(--glass-hover-rgb), 0.05) !important;
@@ -1669,9 +1713,9 @@ button.overview-summary-tile:focus-visible {
   background: rgba(var(--glass-hover-rgb), 0.055) !important;
   border-color: var(--glass-divider) !important;
 }
-/* Nested cards, client cards, sub-boxes & sidebar tiles (pure translucent, zero nested backdrop-filter) */
-[data-theme-glass="on"] .panel .mantine-Card-root,
-[data-theme-glass="on"] .panel .mantine-Paper-root,
+/* All non-top-level Cards/Papers (inside panels, modals, drawers, accordions, etc.) & sub-tiles */
+[data-theme-glass="on"] .mantine-Card-root:not(.panel):not(.overview-metrics),
+[data-theme-glass="on"] .mantine-Paper-root:not(.panel):not(.overview-metrics):not(.mantine-Modal-content):not(.mantine-Drawer-content):not(.theme-studio-drawer):not(.mantine-Popover-dropdown):not(.mantine-Menu-dropdown):not(.mantine-Combobox-dropdown):not(.mantine-Notification-root):not(.app-toast),
 [data-theme-glass="on"] .client-card,
 [data-theme-glass="on"] .glass-subbox,
 [data-theme-glass="on"] .sidebar-device,
@@ -1686,8 +1730,8 @@ button.overview-summary-tile:focus-visible {
 [data-theme-glass="on"] .theme-color-picker-wrap {
   background: rgba(var(--glass-hover-rgb), 0.05) !important;
   border-color: var(--glass-divider) !important;
-  backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
   box-shadow: none;
 }
 [data-theme-glass="on"] .app-sidebar .github-card:hover,
@@ -1776,8 +1820,8 @@ button.overview-summary-tile:focus-visible {
   background: rgba(var(--glass-hover-rgb), 0.04) !important;
 }
 [data-theme-glass="on"] .mantine-Alert-root:not(.panel .mantine-Alert-root) {
-  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 175%));
   -webkit-backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 175%));
+  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 175%));
 }
 [data-theme-glass="on"] .mantine-Alert-root[data-variant="light"] {
   border: 1px solid color-mix(in srgb, var(--alert-color, currentColor) 22%, transparent) !important;
@@ -1927,8 +1971,8 @@ button.overview-summary-tile:focus-visible {
 }
 [data-theme-glass="on"] .traffic-alert-banner {
   border-radius: var(--theme-panel-radius, 14px);
-  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 180%));
   -webkit-backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 180%));
+  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 180%));
 }
 [data-theme-glass="on"] .traffic-alert-banner.is-exceeded {
   background: rgba(205, 32, 32, 0.56) !important;
@@ -1958,7 +2002,8 @@ button.overview-summary-tile:focus-visible {
 [data-theme-glass="on"] .signal-vendor-reference li {
   border-color: var(--glass-divider) !important;
 }
-/* Floating glass overlays (Modals, Drawers, Dropdowns, Tooltips, ChartTooltips, Slider labels, Toasts) */
+/* Floating frosted-glass overlays (Modals, Drawers, Dropdowns, Tooltips, ChartTooltips, Slider labels, Toasts)
+   Enforces a thick frosted-glass blur & opacity floor so underlying page text never bleeds through. */
 [data-theme-glass="on"] .mantine-Modal-content,
 [data-theme-glass="on"] .mantine-Drawer-content,
 [data-theme-glass="on"] .theme-studio-drawer,
@@ -1969,11 +2014,43 @@ button.overview-summary-tile:focus-visible {
 [data-theme-glass="on"] .mantine-Slider-label,
 [data-theme-glass="on"] .mantine-ChartTooltip-tooltip,
 [data-theme-glass="on"] .chart-hover-tooltip,
+[data-theme-glass="on"] .mantine-Notification-root,
 [data-theme-glass="on"] .app-toast {
-  background: rgba(var(--glass-surface-rgb), min(0.88, calc(var(--glass-alpha, 0.68) + 0.16))) !important;
-  backdrop-filter: blur(calc(var(--glass-blur, 18px) + 4px)) saturate(var(--glass-saturate, 170%));
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 18px) + 4px)) saturate(var(--glass-saturate, 170%));
+  background: rgba(var(--glass-surface-rgb), var(--glass-overlay-alpha, 0.80)) !important;
+  -webkit-backdrop-filter: blur(var(--glass-overlay-blur, 24px)) saturate(var(--glass-overlay-saturate, 180%)) !important;
+  backdrop-filter: blur(var(--glass-overlay-blur, 24px)) saturate(var(--glass-overlay-saturate, 180%)) !important;
   border: 1px solid var(--glass-border) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    0 20px 56px rgba(15, 23, 42, 0.16);
+}
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Modal-content,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Drawer-content,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .theme-studio-drawer,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Popover-dropdown,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Menu-dropdown,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Combobox-dropdown,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Tooltip-tooltip,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Slider-label,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-ChartTooltip-tooltip,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .chart-hover-tooltip,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Notification-root,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .app-toast {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.10),
+    0 24px 64px rgba(0, 0, 0, 0.48);
+}
+/* Drawers sit flush against viewport edges: never show a 4-sided outer frame border */
+[data-theme-glass="on"] .mantine-Drawer-content,
+[data-theme-glass="on"] .theme-studio-drawer,
+[data-theme-glass="on"] .app-sidebar.mobile-navigation {
+  border: 0 !important;
+  box-shadow: 0 0 42px rgba(15, 23, 42, 0.22);
+}
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .mantine-Drawer-content,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .theme-studio-drawer,
+[data-theme-glass="on"][data-mantine-color-scheme="dark"] .app-sidebar.mobile-navigation {
+  box-shadow: 0 0 48px rgba(0, 0, 0, 0.52);
 }
 [data-theme-glass="on"] .mantine-Tooltip-tooltip,
 [data-theme-glass="on"] .mantine-Slider-label {
@@ -1981,13 +2058,13 @@ button.overview-summary-tile:focus-visible {
 }
 [data-theme-glass="on"] .login-form-area {
   background: rgba(var(--glass-surface-rgb), var(--glass-alpha, 0.72));
-  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
   -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
+  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturate, 170%));
 }
 [data-theme-bg="on"] .login-story {
   background: rgba(18, 26, 42, 0.62) !important;
-  backdrop-filter: blur(var(--glass-blur, 16px)) saturate(var(--glass-saturate, 170%));
   -webkit-backdrop-filter: blur(var(--glass-blur, 16px)) saturate(var(--glass-saturate, 170%));
+  backdrop-filter: blur(var(--glass-blur, 16px)) saturate(var(--glass-saturate, 170%));
 }
 
 /* Apple Liquid Glass: high-clarity optical lens, Fresnel specular rim, meniscus depth & 60fps pointer glint */
@@ -2024,8 +2101,8 @@ button.overview-summary-tile:focus-visible {
 [data-theme-style="liquid-glass"] .overview-metrics {
   position: relative;
   border: 0 !important;
-  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 195%)) brightness(1.05) contrast(1.02);
   -webkit-backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 195%)) brightness(1.05) contrast(1.02);
+  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 195%)) brightness(1.05) contrast(1.02);
   box-shadow:
     inset 0 0 18px rgba(255, 255, 255, 0.12),
     0 0 0 0.5px rgba(15, 23, 42, 0.06),
@@ -2035,8 +2112,8 @@ button.overview-summary-tile:focus-visible {
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .panel,
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .overview-summary,
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .overview-metrics {
-  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 195%)) brightness(1.06) contrast(1.04);
   -webkit-backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 195%)) brightness(1.06) contrast(1.04);
+  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 195%)) brightness(1.06) contrast(1.04);
   box-shadow:
     inset 0 0 20px rgba(255, 255, 255, 0.018),
     0 12px 32px rgba(0, 0, 0, 0.36),
@@ -2097,16 +2174,16 @@ button.overview-summary-tile:focus-visible {
   mask-composite: exclude;
 }
 [data-theme-style="liquid-glass"] .app-header {
-  backdrop-filter: blur(calc(var(--glass-blur, 14px) + 4px)) saturate(var(--glass-saturate, 195%)) brightness(1.04);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 14px) + 4px)) saturate(var(--glass-saturate, 195%)) brightness(1.04);
+  -webkit-backdrop-filter: blur(var(--glass-chrome-blur, 18px)) saturate(var(--glass-saturate, 195%)) brightness(1.04);
+  backdrop-filter: blur(var(--glass-chrome-blur, 18px)) saturate(var(--glass-saturate, 195%)) brightness(1.04);
   box-shadow: 0 4px 18px rgba(15, 23, 42, 0.04);
 }
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .app-header {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.20);
 }
 [data-theme-style="liquid-glass"] .app-sidebar {
-  backdrop-filter: blur(calc(var(--glass-blur, 14px) + 4px)) saturate(var(--glass-saturate, 195%)) brightness(1.03);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur, 14px) + 4px)) saturate(var(--glass-saturate, 195%)) brightness(1.03);
+  -webkit-backdrop-filter: blur(var(--glass-chrome-blur, 18px)) saturate(var(--glass-saturate, 195%)) brightness(1.03);
+  backdrop-filter: blur(var(--glass-chrome-blur, 18px)) saturate(var(--glass-saturate, 195%)) brightness(1.03);
   box-shadow: 4px 0 20px rgba(15, 23, 42, 0.03);
 }
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .app-sidebar {
@@ -2162,7 +2239,7 @@ button.overview-summary-tile:focus-visible {
 [data-theme-style="liquid-glass"] .band-card,
 [data-theme-style="liquid-glass"] .client-card,
 [data-theme-style="liquid-glass"] .glass-subbox,
-[data-theme-style="liquid-glass"] .panel .mantine-Card-root {
+[data-theme-style="liquid-glass"] .mantine-Card-root:not(.panel):not(.overview-metrics) {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.50),
     0 3px 10px rgba(15, 23, 42, 0.04);
@@ -2173,7 +2250,7 @@ button.overview-summary-tile:focus-visible {
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .band-card,
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .client-card,
 [data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .glass-subbox,
-[data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .panel .mantine-Card-root {
+[data-theme-style="liquid-glass"][data-mantine-color-scheme="dark"] .mantine-Card-root:not(.panel):not(.overview-metrics) {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
     0 4px 12px rgba(0, 0, 0, 0.16);

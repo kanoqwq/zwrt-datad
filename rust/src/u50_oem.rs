@@ -776,7 +776,7 @@ impl Bridge {
         }
     }
 
-    async fn drop_session(&self) {
+    pub async fn drop_session(&self) {
         *self.inner.session.lock().await = None;
     }
 }

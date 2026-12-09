@@ -52,9 +52,13 @@ import {
   ThemeStudioButton,
   ThemeStudioDrawer,
   applyThemePrefsToDom,
+  clearLegacyLocalTheme,
+  dataUrlToBlob,
+  fetchServerTheme,
   generateBrandScale,
-  loadThemePrefs,
-  saveThemePrefs,
+  readLegacyLocalTheme,
+  sanitizeThemePrefs,
+  toServerThemePayload,
 } from "./theme-studio.jsx";
 import { ToastHost } from "./toast.jsx";
 import { toast } from "../toasts.js";
@@ -79,17 +83,20 @@ import {
   HardDrive,
   History,
   Info,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Monitor,
   Moon,
   Radio,
   RefreshCw,
+  Repeat,
   Shield,
   ShieldAlert,
   ShieldBan,
   Sun,
   Terminal,
+  Usb,
   Users,
   Wifi,
   X,
@@ -141,7 +148,9 @@ const loadForward = () => import("./forward-page.jsx");
 const loadNms = () => import("./nms-page.jsx");
 const loadDevui = () => import("./devui-page.jsx");
 const loadBattery = () => import("./battery-page.jsx");
+const loadPowerbank = () => import("./powerbank-page.jsx");
 const loadAdblock = () => import("./adblock-page.jsx");
+const loadRepeater = () => import("./repeater-page.jsx");
 const loadTools = () => import("./device-tools.jsx");
 const pagePrefetchers = {
   overview: loadOverview,
@@ -151,6 +160,7 @@ const pagePrefetchers = {
   sms: loadSms,
   apn: loadApn,
   wifi: loadWifi,
+  repeater: loadRepeater,
   clients: loadClients,
   signal: loadSignal,
   efs: loadEfs,
@@ -168,10 +178,12 @@ const pagePrefetchers = {
   nms: loadNms,
   devui: loadDevui,
   battery: loadBattery,
+  powerbank: loadPowerbank,
   adblock: loadAdblock,
   shell: loadTools,
   ota: loadTools,
   oem: loadTools,
+  password: loadTools,
 };
 const prefetched = new Set();
 function prefetchPage(id) {
@@ -214,9 +226,11 @@ const ForwardPage = lazyExport(loadForward, "ForwardPage");
 const NmsPage = lazyExport(loadNms, "NmsPage");
 const DevuiPage = lazyExport(loadDevui, "DevuiPage");
 const BatteryPage = lazyExport(loadBattery, "BatteryPage");
+const PowerbankPage = lazyExport(loadPowerbank, "PowerbankPage");
 const AdblockPage = lazyExport(loadAdblock, "AdblockPage");
+const RepeaterPage = lazyExport(loadRepeater, "RepeaterPage");
 const toolsPages = Object.fromEntries(
-  ["Shell", "Ota", "Oem"].map((name) => [
+  ["Shell", "Ota", "Oem", "Password"].map((name) => [
     name.toLowerCase(),
     lazyExport(loadTools, name + "Page"),
   ]),
@@ -274,6 +288,7 @@ const pages = [
     ["cell-lock", "小区锁定", Antenna],
     ["apn", "APN 管理", Network],
     ["wifi", "热点设置", Wifi],
+    ["repeater", "Wi-Fi 中继", Repeat],
     ["clients", "已连设备", Users],
     ["cellular", "蜂窝网络", Radio],
     ["lan", "LAN 设置", Cable],
@@ -289,8 +304,10 @@ const pages = [
     ["ota", "datad 更新", HardDrive],
     ["nms", "NMS 远程管理", Globe],
     ["oem", "官方后台避让", Shield],
+    ["password", "修改后台密码", KeyRound],
     ["devui", "屏幕 UI (DevUI)", Monitor],
     ["battery", "电池监控与曲线", BatteryCharging],
+    ["powerbank", "USB-A 供电管理", Usb],
   ].map(([id, label, icon]) => ({
     id,
     label,
@@ -307,12 +324,14 @@ function PageContent({ page }) {
     sms: SmsPage,
     apn: ApnPage,
     wifi: WifiPage,
+    repeater: RepeaterPage,
     clients: ClientsPage,
     signal: SignalPage,
     forward: ForwardPage,
     nms: NmsPage,
     devui: DevuiPage,
     battery: BatteryPage,
+    powerbank: PowerbankPage,
     adblock: AdblockPage,
     ...settingsPages,
     ...automationPages,
@@ -400,7 +419,7 @@ function useDialogs() {
       centered
       radius="lg"
       padding="lg"
-      overlayProps={{ backgroundOpacity: 0.38, blur: config?.overlayBlur ?? 4 }}
+      overlayProps={{ backgroundOpacity: 0.28, blur: config?.overlayBlur ?? 4 }}
       transitionProps={{ transition: "pop", duration: reduce ? 0 : 180 }}
       onExitTransitionEnd={() => setConfig((c) => (c?.opened ? c : null))}
     >
@@ -472,7 +491,7 @@ function Brand({ large = false }) {
     </Group>
   );
 }
-function ThemeToggle({ compact = false }) {
+function ThemeToggle({ compact = false, onSchemeChange }) {
   const { setColorScheme } = useMantineColorScheme();
   const computed = useComputedColorScheme("light", {
     getInitialValueInEffect: true,
@@ -491,6 +510,7 @@ function ThemeToggle({ compact = false }) {
       window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     if (typeof document === "undefined" || !document.startViewTransition || reduced) {
       setColorScheme(next);
+      onSchemeChange?.(next);
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
@@ -504,6 +524,7 @@ function ThemeToggle({ compact = false }) {
     const transition = document.startViewTransition(() => {
       flushSync(() => setColorScheme(next));
     });
+    onSchemeChange?.(next);
     transition.ready
       .then(() => {
         document.documentElement.animate(
@@ -578,7 +599,7 @@ function ThemeToggle({ compact = false }) {
     </Tooltip>
   );
 }
-function Login({ api, onConnected, themePrefs, onOpenTheme }) {
+function Login({ api, onConnected, themePrefs, onOpenTheme, onSchemeChange }) {
   const preferences = useMemo(() => createLoginPreferences(api.base), [api]);
   const [saved] = useState(() => preferences.read());
   const [user, setUser] = useState(saved?.user ?? "admin"),
@@ -733,7 +754,7 @@ function Login({ api, onConnected, themePrefs, onOpenTheme }) {
                   online
                   onClick={onOpenTheme}
                 />
-                <ThemeToggle />
+                <ThemeToggle onSchemeChange={onSchemeChange} />
               </Group>
             </Group>
             <Box>
@@ -893,7 +914,79 @@ function Login({ api, onConnected, themePrefs, onOpenTheme }) {
     </div>
   );
 }
-function App({ themePrefs, onOpenTheme }) {
+const APP_SHELL_HEADER = { height: 65 };
+const APP_SHELL_NAVBAR = {
+  width: 236,
+  breakpoint: "sm",
+  collapsed: { mobile: true },
+};
+function WorkspaceStage({ reducedMotion, children }) {
+  const [animating, setAnimating] = useState(!reducedMotion);
+  return (
+    <motion.div
+      className="workspace-stage"
+      data-ws-anim={animating ? "1" : undefined}
+      initial={reducedMotion ? false : { "--ws-o": 0 }}
+      animate={{
+        "--ws-o": 1,
+        transition: {
+          duration: reducedMotion ? 0 : 0.22,
+          ease: [0.22, 1, 0.36, 1],
+        },
+      }}
+      onAnimationComplete={(def) => {
+        if (def && typeof def === "object" && def["--ws-o"] === 1) {
+          setAnimating(false);
+        }
+      }}
+    >
+      {children}
+    </motion.div>
+  );
+}
+function PageStage({ reducedMotion, children }) {
+  const ref = useRef(null);
+  const [animating, setAnimating] = useState(!reducedMotion);
+  return (
+    <motion.div
+      ref={ref}
+      className="page-stage"
+      data-stage-anim={animating ? "1" : undefined}
+      initial={reducedMotion ? false : { "--stage-o": 0, "--stage-y": 10 }}
+      animate={{
+        "--stage-o": 1,
+        "--stage-y": 0,
+        transition: {
+          duration: reducedMotion ? 0 : 0.28,
+          ease: [0.22, 1, 0.36, 1],
+        },
+      }}
+      exit={
+        reducedMotion
+          ? undefined
+          : {
+              "--stage-o": 0,
+              "--stage-y": -4,
+              transition: {
+                duration: 0.1,
+                ease: [0.4, 0, 1, 1],
+              },
+            }
+      }
+      onAnimationStart={() => {
+        if (!reducedMotion && ref.current) ref.current.dataset.stageAnim = "1";
+      }}
+      onAnimationComplete={(def) => {
+        if (def && typeof def === "object" && def["--stage-o"] === 1) {
+          setAnimating(false);
+        }
+      }}
+    >
+      {children}
+    </motion.div>
+  );
+}
+function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
   const [connection, setConnection] = useState(null),
     [page, setPage] = useState(
       pages.find((x) => x.id === location.hash.slice(1))?.id ?? "overview",
@@ -956,6 +1049,9 @@ function App({ themePrefs, onOpenTheme }) {
     services.current = { api, efs: new EfsClient(api) };
   }
   const { api, efs } = services.current;
+  useEffect(() => {
+    onAuthApi?.(connection ? api : null);
+  }, [connection, api, onAuthApi]);
   const signalCache = (services.current.signalCache ??= new SignalSummaryStore(
     api.base.href,
   ));
@@ -1148,6 +1244,9 @@ function App({ themePrefs, onOpenTheme }) {
   const hasDevui = (connection?.capabilities?.controls ?? []).includes(
     "devui.status",
   );
+  const hasPowerbank = (connection?.capabilities?.controls ?? []).includes(
+    "powerbank.status",
+  );
   const pageById = useMemo(
     () => Object.fromEntries(pages.map((p) => [p.id, p])),
     [],
@@ -1156,7 +1255,7 @@ function App({ themePrefs, onOpenTheme }) {
     .map((id) => pageById[id])
     .filter(Boolean);
   const pinnedNavItems = pinnedNav
-    .filter((id) => id !== "devui" || hasDevui)
+    .filter((id) => (id !== "devui" || hasDevui) && (id !== "powerbank" || hasPowerbank))
     .map((id) => pageById[id])
     .filter(Boolean);
   const settingsNavItem = pageById.settings;
@@ -1175,9 +1274,6 @@ function App({ themePrefs, onOpenTheme }) {
       className="nav-link"
     />
   );
-  useEffect(() => {
-    window.scrollTo({ top: 0, behavior: "instant" });
-  }, [page]);
   const navigationContent = (
     <Stack className="navigation-content" h="100%" gap={20}>
       <ScrollArea className="navigation-links" type="auto" offsetScrollbars>
@@ -1238,26 +1334,18 @@ function App({ themePrefs, onOpenTheme }) {
           onConnected={connected}
           themePrefs={themePrefs}
           onOpenTheme={onOpenTheme}
+          onSchemeChange={onSchemeChange}
         />
       ) : (
-        <motion.div
-          key="workspace-view"
-          initial={reducedMotion ? false : { opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-        >
+        <WorkspaceStage key="workspace-view" reducedMotion={reducedMotion}>
           <AppShell
-          layout="alt"
-          header={{ height: 65 }}
-          navbar={{
-            width: 236,
-            breakpoint: "sm",
-            collapsed: { mobile: true },
-          }}
-          padding={0}
-          transitionDuration={180}
-          className="app-shell"
-        >
+            layout="alt"
+            header={APP_SHELL_HEADER}
+            navbar={APP_SHELL_NAVBAR}
+            padding={0}
+            transitionDuration={180}
+            className="app-shell"
+          >
           <AppShell.Navbar className="app-sidebar" p={20} visibleFrom="sm">
             <Stack h="100%" gap={28}>
               <Box className="sidebar-brand" pt={8} px={8}>
@@ -1318,7 +1406,7 @@ function App({ themePrefs, onOpenTheme }) {
                   onClick={onOpenTheme}
                 />
                 <div className="header-divider" />
-                <ThemeToggle compact />
+                <ThemeToggle compact onSchemeChange={onSchemeChange} />
                 <Tooltip label="退出登录">
                   <ActionIcon
                     variant="subtle"
@@ -1424,34 +1512,7 @@ function App({ themePrefs, onOpenTheme }) {
                   </div>
                 )}
               <AnimatePresence mode="wait">
-                <motion.div
-                  key={page}
-                  className="page-stage"
-                  initial={reducedMotion ? false : { opacity: 0, y: 10 }}
-                  animate={{
-                    opacity: 1,
-                    y: 0,
-                    transition: {
-                      duration: reducedMotion ? 0 : 0.28,
-                      ease: [0.22, 1, 0.36, 1],
-                    },
-                  }}
-                  transformTemplate={({ y }, generated) =>
-                    !y || y === 0 || y === "0px" ? "none" : generated
-                  }
-                  exit={
-                    reducedMotion
-                      ? undefined
-                      : {
-                          opacity: 0,
-                          y: -4,
-                          transition: {
-                            duration: 0.1,
-                            ease: [0.4, 0, 1, 1],
-                          },
-                        }
-                  }
-                >
+                <PageStage key={page} reducedMotion={reducedMotion}>
                   <Group justify="space-between" align="center" mb={25} gap="sm">
                     <Box>
                       <Title
@@ -1480,7 +1541,7 @@ function App({ themePrefs, onOpenTheme }) {
                   <Suspense fallback={<PageSkeleton />}>
                     <PageContent page={page} />
                   </Suspense>
-                </motion.div>
+                </PageStage>
               </AnimatePresence>
               <Group
                 justify="space-between"
@@ -1497,7 +1558,7 @@ function App({ themePrefs, onOpenTheme }) {
             </Container>
           </AppShell.Main>
         </AppShell>
-        </motion.div>
+        </WorkspaceStage>
       )}
       {connection && <OemReminder key={api.generation} />}
       {modal}
@@ -1669,30 +1730,246 @@ function buildMantineTheme(prefs) {
       Button: Button.extend({ defaultProps: { fw: 500 } }),
       Card: Card.extend({ defaultProps: { radius: "lg" } }),
       Modal: Modal.extend({
-        defaultProps: { padding: "lg", scrollAreaComponent: ModalScrollArea },
+        defaultProps: {
+          padding: "lg",
+          scrollAreaComponent: ModalScrollArea,
+          lockScroll: false,
+          overlayProps: { backgroundOpacity: 0.28, blur: 4 },
+        },
+      }),
+      Drawer: Drawer.extend({
+        defaultProps: { lockScroll: false },
       }),
     },
   });
 }
 
-function ThemedShell({ prefs, onChangePrefs, onResetPrefs }) {
+function createMemoryColorSchemeManager() {
+  let current = "auto";
+  return {
+    get: (defaultValue) => current || defaultValue || "auto",
+    set: (value) => {
+      current = value;
+    },
+    subscribe: () => {},
+    unsubscribe: () => {},
+    clear: () => {
+      current = "auto";
+    },
+  };
+}
+
+const MEMORY_COLOR_SCHEME_MANAGER = createMemoryColorSchemeManager();
+
+function ThemedShell({ prefs, setPrefs }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [authApi, setAuthApi] = useState(null);
+  const { colorScheme, setColorScheme } = useMantineColorScheme();
   const computed = useComputedColorScheme("light", {
     getInitialValueInEffect: true,
   });
   const isDark = computed === "dark";
+  const saveTimerRef = useRef(0);
+  const pendingMigrationRef = useRef(null);
+  const migratingRef = useRef(false);
+  const authApiRef = useRef(authApi);
+  authApiRef.current = authApi;
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const colorSchemeRef = useRef(colorScheme);
+  colorSchemeRef.current = colorScheme;
+  const setColorSchemeRef = useRef(setColorScheme);
+  setColorSchemeRef.current = setColorScheme;
+
+  const applyServerColorScheme = useCallback((nextScheme) => {
+    const target = nextScheme || "auto";
+    if (colorSchemeRef.current !== target) {
+      setColorSchemeRef.current(target);
+    }
+  }, []);
+
+  const runPendingMigration = useCallback(
+    async (api) => {
+      const legacy = pendingMigrationRef.current;
+      if (!api || !legacy || migratingRef.current) return;
+      migratingRef.current = true;
+      pendingMigrationRef.current = null;
+      try {
+        if (legacy.bgMode === "upload" && legacy.bgDataUrl?.startsWith("data:image/")) {
+          const blob = dataUrlToBlob(legacy.bgDataUrl);
+          await api.request("/ui-theme/wallpaper", {
+            method: "POST",
+            body: blob,
+            headers: { "Content-Type": blob.type || "image/jpeg" },
+          });
+        }
+        const saved = await api.request("/ui-theme", {
+          method: "POST",
+          body: toServerThemePayload(legacy),
+        });
+        clearLegacyLocalTheme();
+        if (saved) {
+          const clean = sanitizeThemePrefs(saved);
+          setPrefs(clean);
+          applyServerColorScheme(clean.colorScheme);
+        }
+      } catch {
+        pendingMigrationRef.current = legacy;
+      } finally {
+        migratingRef.current = false;
+      }
+    },
+    [setPrefs, applyServerColorScheme],
+  );
+
+  // Load theme & colorScheme from server strictly once on mount (never stored in browser localStorage).
+  useEffect(() => {
+    let active = true;
+    fetchServerTheme()
+      .then(({ configured, prefs: serverPrefs }) => {
+        if (!active) return;
+        if (configured) {
+          clearLegacyLocalTheme();
+          pendingMigrationRef.current = null;
+          setPrefs(serverPrefs);
+          applyServerColorScheme(serverPrefs.colorScheme);
+        } else {
+          // One-time migration if the user already customized theme in legacy localStorage.
+          const legacy = readLegacyLocalTheme();
+          if (legacy) {
+            pendingMigrationRef.current = legacy;
+            setPrefs(legacy);
+            applyServerColorScheme(legacy.colorScheme);
+            if (authApiRef.current) {
+              runPendingMigration(authApiRef.current);
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // Offline / pre-boot fallback: keep defaults
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Once authenticated, migrate any legacy local theme once.
+  useEffect(() => {
+    if (!authApi) return;
+    runPendingMigration(authApi);
+  }, [authApi, runPendingMigration]);
+
+  useEffect(
+    () => () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    },
+    [],
+  );
+
+  const persistToServer = useCallback(
+    (nextPrefs, extra = {}, immediate = false) => {
+      if (!authApi) return;
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = 0;
+      }
+      const run = () => {
+        authApi
+          .request("/ui-theme", {
+            method: "POST",
+            body: toServerThemePayload(nextPrefs, extra),
+          })
+          .then((saved) => {
+            if (saved && typeof saved === "object") {
+              setPrefs((cur) => ({
+                ...cur,
+                hasWallpaper: Boolean(saved.hasWallpaper),
+                wallpaperVersion: Number(saved.wallpaperVersion) || 0,
+              }));
+            }
+          })
+          .catch(() => {});
+      };
+      if (immediate) run();
+      else saveTimerRef.current = window.setTimeout(run, 240);
+    },
+    [authApi, setPrefs],
+  );
+
+  const handleChangePrefs = useCallback(
+    (next) => {
+      setPrefs(next);
+      persistToServer(next, {}, false);
+    },
+    [setPrefs, persistToServer],
+  );
+
+  const handleSchemeChange = useCallback(
+    (nextScheme) => {
+      const next = { ...prefsRef.current, colorScheme: nextScheme };
+      setPrefs(next);
+      persistToServer(next, { colorScheme: nextScheme }, true);
+    },
+    [setPrefs, persistToServer],
+  );
+
+  const handleUploadWallpaper = useCallback(
+    async (blob) => {
+      if (!authApi) throw new Error("请先登录设备");
+      const saved = await authApi.request("/ui-theme/wallpaper", {
+        method: "POST",
+        body: blob,
+        headers: { "Content-Type": blob.type || "image/jpeg" },
+      });
+      const clean = sanitizeThemePrefs(saved);
+      setPrefs(clean);
+      clearLegacyLocalTheme();
+      return clean;
+    },
+    [authApi, setPrefs],
+  );
+
+  const handleClearWallpaper = useCallback(() => {
+    const next = {
+      ...prefsRef.current,
+      bgMode: "none",
+      bgDataUrl: "",
+      hasWallpaper: false,
+      wallpaperVersion: 0,
+    };
+    setPrefs(next);
+    persistToServer(next, { bgMode: "none", clearWallpaper: true }, true);
+  }, [setPrefs, persistToServer]);
+
+  const handleResetPrefs = useCallback(() => {
+    const next = { ...DEFAULT_THEME_PREFS };
+    setPrefs(next);
+    applyServerColorScheme("auto");
+    persistToServer(next, { clearWallpaper: true }, true);
+    clearLegacyLocalTheme();
+  }, [setPrefs, applyServerColorScheme, persistToServer]);
 
   return (
     <>
       <ThemeBackdrop prefs={prefs} isDark={isDark} />
       <ToastHost />
-      <App themePrefs={prefs} onOpenTheme={() => setDrawerOpen(true)} />
+      <App
+        themePrefs={prefs}
+        onOpenTheme={() => setDrawerOpen(true)}
+        onSchemeChange={handleSchemeChange}
+        onAuthApi={setAuthApi}
+      />
       <ThemeStudioDrawer
         opened={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         prefs={prefs}
-        onChange={onChangePrefs}
-        onReset={onResetPrefs}
+        onChange={handleChangePrefs}
+        onUploadWallpaper={handleUploadWallpaper}
+        onClearWallpaper={handleClearWallpaper}
+        onReset={handleResetPrefs}
+        canSave={Boolean(authApi)}
         isDark={isDark}
       />
     </>
@@ -1701,14 +1978,13 @@ function ThemedShell({ prefs, onChangePrefs, onResetPrefs }) {
 
 function Root() {
   const [prefs, setPrefs] = useState(() => {
-    const initial = loadThemePrefs();
+    const initial = { ...DEFAULT_THEME_PREFS };
     applyThemePrefsToDom(initial);
     return initial;
   });
 
   useEffect(() => {
     applyThemePrefsToDom(prefs);
-    saveThemePrefs(prefs);
   }, [prefs]);
 
   const mantineTheme = useMemo(
@@ -1717,16 +1993,16 @@ function Root() {
   );
 
   return (
-    <MantineProvider theme={mantineTheme} defaultColorScheme="auto">
+    <MantineProvider
+      theme={mantineTheme}
+      defaultColorScheme="auto"
+      colorSchemeManager={MEMORY_COLOR_SCHEME_MANAGER}
+    >
       <MotionConfig
         reducedMotion="user"
         transition={{ type: "spring", stiffness: 380, damping: 32 }}
       >
-        <ThemedShell
-          prefs={prefs}
-          onChangePrefs={setPrefs}
-          onResetPrefs={() => setPrefs({ ...DEFAULT_THEME_PREFS })}
-        />
+        <ThemedShell prefs={prefs} setPrefs={setPrefs} />
       </MotionConfig>
     </MantineProvider>
   );

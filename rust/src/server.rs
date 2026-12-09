@@ -60,6 +60,9 @@ pub(crate) struct Inner {
     efs: crate::efs::Efs,
     static_leases: Mutex<crate::static_leases::Store>,
     adblock: Mutex<crate::adblock::Store>,
+    powerbank: Mutex<crate::u50_powerbank::Store>,
+    ui_theme: Mutex<crate::ui_theme::Store>,
+    wifi_repeater: Arc<std::sync::Mutex<crate::wifi_repeater::Store>>,
     token: Option<String>,
     sessions: Mutex<Sessions>,
     device_session: Mutex<Option<DeviceSession>>,
@@ -552,6 +555,11 @@ impl App {
                 efs: crate::efs::Efs::new(&data_dir),
                 static_leases: Mutex::new(crate::static_leases::Store::load(&data_dir)),
                 adblock: Mutex::new(crate::adblock::Store::load(&data_dir)),
+                powerbank: Mutex::new(crate::u50_powerbank::Store::load(&data_dir)),
+                ui_theme: Mutex::new(crate::ui_theme::Store::load(&data_dir)),
+                wifi_repeater: Arc::new(std::sync::Mutex::new(
+                    crate::wifi_repeater::Store::load(&data_dir),
+                )),
                 hosts: Mutex::new(crate::hosts::Manager::new(&data_dir)),
                 _data_dir: data_dir,
                 token,
@@ -593,7 +601,20 @@ impl App {
                 let _ = ab.apply_runtime();
             }
         }
+        {
+            let mut pb = app.inner.powerbank.lock().await;
+            let _ = pb.apply_on_boot();
+        }
+        {
+            let rep = app.inner.wifi_repeater.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut guard) = rep.lock() {
+                    guard.apply_on_boot();
+                }
+            });
+        }
         app.spawn_adblock_reconcile();
+        app.spawn_wifi_repeater_reconcile();
         app.spawn_sampler();
         app.spawn_battery_history();
         app.spawn_ota();
@@ -651,6 +672,25 @@ impl App {
                 if ab.is_enabled() {
                     ab.reconcile_runtime();
                 }
+            }
+        });
+    }
+    fn spawn_wifi_repeater_reconcile(&self) {
+        let rep = self.inner.wifi_repeater.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                let enabled = rep.lock().map(|g| g.is_enabled()).unwrap_or(false);
+                if !enabled {
+                    continue;
+                }
+                let rep_bg = rep.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut guard) = rep_bg.lock() {
+                        guard.reconcile();
+                    }
+                })
+                .await;
             }
         });
     }
@@ -1105,6 +1145,34 @@ impl App {
                 "/adblock/test",
                 post(adblock_test_post).layer(RequestBodyLimitLayer::new(1024)),
             )
+            .route("/powerbank", get(powerbank_get))
+            .route(
+                "/powerbank/config",
+                post(powerbank_config_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route(
+                "/ui-theme",
+                get(ui_theme_get)
+                    .post(ui_theme_post)
+                    .layer(RequestBodyLimitLayer::new(16 * 1024)),
+            )
+            .route("/wifi-repeater", get(wifi_repeater_get))
+            .route(
+                "/wifi-repeater/scan",
+                post(wifi_repeater_scan_post).layer(RequestBodyLimitLayer::new(512)),
+            )
+            .route(
+                "/wifi-repeater/config",
+                post(wifi_repeater_config_post).layer(RequestBodyLimitLayer::new(8192)),
+            )
+            .route(
+                "/wifi-repeater/disconnect",
+                post(wifi_repeater_disconnect_post).layer(RequestBodyLimitLayer::new(512)),
+            )
+            .route(
+                "/wifi-repeater/saved/delete",
+                post(wifi_repeater_saved_delete_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
             .route(
                 "/tasks",
                 get(tasks_get)
@@ -1138,7 +1206,8 @@ impl App {
             .route(
                 "/cloud/app/quick-connect",
                 post(cloud_app_quick_connect).layer(RequestBodyLimitLayer::new(4096)),
-            );
+            )
+            .route("/auth/password", post(auth_change_password));
         if !require_auth {
             router = router
                 .route(
@@ -1164,6 +1233,26 @@ impl App {
         if require_auth {
             router = router.layer(middleware::from_fn_with_state(self.clone(), authenticate));
         }
+        // Apply the 1 MiB default body limit to standard routes, then merge the
+        // dedicated 3 MiB wallpaper endpoint (with its own auth & size guard) so
+        // uploaded wallpapers persist cleanly on the device without relaxing other routes.
+        router = router.layer(RequestBodyLimitLayer::new(1024 * 1024));
+        let mut wallpaper_router = Router::new()
+            .route(
+                "/ui-theme/wallpaper",
+                get(ui_theme_wallpaper_get).post(ui_theme_wallpaper_post),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(
+                crate::ui_theme::MAX_WALLPAPER_BYTES,
+            ))
+            .layer(RequestBodyLimitLayer::new(
+                crate::ui_theme::MAX_WALLPAPER_BYTES,
+            ));
+        if require_auth {
+            wallpaper_router = wallpaper_router
+                .layer(middleware::from_fn_with_state(self.clone(), authenticate));
+        }
+        router = router.merge(wallpaper_router);
         // Only the fixed public application shell is outside API authentication.
         // Data, modem operations and long-lived streams retain their existing guards.
         #[cfg(feature = "web-ui")]
@@ -1178,9 +1267,7 @@ impl App {
                 .layer(middleware::from_fn(lan_cors))
                 .layer(middleware::from_fn(lan_source_filter));
         }
-        let router = router
-            .layer(RequestBodyLimitLayer::new(1024 * 1024))
-            .with_state(self.clone());
+        let router = router.with_state(self.clone());
         let listener = TcpListener::bind(addr).await?;
         let shutdown_app = self.clone();
         let result = axum::serve(
@@ -1508,7 +1595,9 @@ async fn authenticate(State(app): State<App>, request: Request, next: Next) -> R
     if matches!(
         path,
         "/" | "/healthz" | "/auth/login" | "/auth/exchange" | "/webshell" | "/webshell/status"
-    ) {
+    ) || (*request.method() == Method::GET
+        && matches!(path, "/ui-theme" | "/ui-theme/wallpaper"))
+    {
         return next.run(request).await;
     }
     let headers = request.headers();
@@ -1565,6 +1654,99 @@ async fn auth_login(State(app): State<App>, headers: HeaderMap) -> Response {
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok":false,"error":"token_issue_failed"})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn auth_change_password(
+    State(app): State<App>,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Response {
+    let Some(ctl) = crate::u50_ctl::get() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "unsupported",
+                    "message": "当前设备暂不支持在线修改管理密码"
+                }
+            })),
+        )
+            .into_response();
+    };
+    match ctl
+        .change_password(&req.current_password, &req.new_password)
+        .await
+    {
+        Ok(()) => match app.inner.sessions.lock().await.revoke_all_and_issue() {
+            Ok((token, expires_at)) => (
+                StatusCode::OK,
+                Json(auth::token_reply(token, expires_at)),
+            )
+                .into_response(),
+            Err(_) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+        },
+        Err(crate::u50_ctl::ChangePasswordError::InvalidCurrent) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "invalid_current_password",
+                    "message": "当前密码不正确"
+                }
+            })),
+        )
+            .into_response(),
+        Err(crate::u50_ctl::ChangePasswordError::SameAsCurrent) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "same_password",
+                    "message": "新密码不能与当前密码相同"
+                }
+            })),
+        )
+            .into_response(),
+        Err(crate::u50_ctl::ChangePasswordError::InvalidNew(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "invalid_new_password",
+                    "message": msg
+                }
+            })),
+        )
+            .into_response(),
+        Err(crate::u50_ctl::ChangePasswordError::OemPaused) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "oem_access_paused",
+                    "message": "当前处于官方后台避让模式，请先关闭避让后再修改密码"
+                }
+            })),
+        )
+            .into_response(),
+        Err(crate::u50_ctl::ChangePasswordError::Failed(msg)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "change_password_failed",
+                    "message": format!("修改密码失败：{msg}")
+                }
+            })),
         )
             .into_response(),
     }
@@ -1728,6 +1910,10 @@ fn capability_controls() -> Vec<&'static str> {
             "hosts.restore",
             "adblock.status",
             "adblock.set_enabled",
+            "wifi_repeater.status",
+            "wifi_repeater.scan",
+            "wifi_repeater.set",
+            "wifi_repeater.disconnect",
         ]);
         if crate::charge_control::is_available() {
             controls.extend_from_slice(&[
@@ -1736,12 +1922,19 @@ fn capability_controls() -> Vec<&'static str> {
                 "battery.charge_control.full_once",
             ]);
         }
+        if crate::u50_powerbank::is_available() {
+            controls.extend_from_slice(&["powerbank.status", "powerbank.set"]);
+        }
         return controls;
     }
     let mut controls = vec![
         "hosts.status",
         "adblock.status",
         "adblock.set_enabled",
+        "wifi_repeater.status",
+        "wifi_repeater.scan",
+        "wifi_repeater.set",
+        "wifi_repeater.disconnect",
         "device.login_info",
         "device.login",
         "device.logout",
@@ -2275,6 +2468,94 @@ async fn control(
             Err(err) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"ok":false,"action":action,"error":{"code":"adblock_apply_failed","message":err}})),
+            )
+                .into_response(),
+        };
+    }
+    if action == "powerbank.status" {
+        let view = app.inner.powerbank.lock().await.status_view();
+        return control_ok(action, view);
+    }
+    if action == "powerbank.set" {
+        let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+        let input: crate::u50_powerbank::UpdateInput = match serde_json::from_value(params) {
+            Ok(v) => v,
+            Err(e) => return invalid_parameter(action, &format!("invalid params: {e}")),
+        };
+        let res = app.inner.powerbank.lock().await.update(input);
+        return match res {
+            Ok(view) => control_ok(action, view),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"action":action,"error":{"code":"powerbank_failed","message":err}})),
+            )
+                .into_response(),
+        };
+    }
+    if action == "wifi_repeater.status" {
+        let rep = app.inner.wifi_repeater.clone();
+        let view = tokio::task::spawn_blocking(move || {
+            rep.lock().map(|g| g.status_view()).unwrap_or_else(|_| json!({}))
+        })
+        .await
+        .unwrap_or_else(|_| json!({}));
+        return control_ok(action, view);
+    }
+    if action == "wifi_repeater.scan" {
+        let rep = app.inner.wifi_repeater.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            rep.lock()
+                .map_err(|_| "repeater lock poisoned".to_owned())
+                .and_then(|mut g| g.scan())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("scan task failed: {e}")));
+        return match res {
+            Ok(view) => control_ok(action, view),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok":false,"action":action,"error":{"code":"repeater_scan_failed","message":err}})),
+            )
+                .into_response(),
+        };
+    }
+    if action == "wifi_repeater.set" {
+        let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+        let input: crate::wifi_repeater::UpdateInput = match serde_json::from_value(params) {
+            Ok(v) => v,
+            Err(e) => return invalid_parameter(action, &format!("invalid params: {e}")),
+        };
+        let rep = app.inner.wifi_repeater.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            rep.lock()
+                .map_err(|_| "repeater lock poisoned".to_owned())
+                .and_then(|mut g| g.update(input))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("repeater task failed: {e}")));
+        return match res {
+            Ok(view) => control_ok(action, view),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"action":action,"error":{"code":"repeater_failed","message":err}})),
+            )
+                .into_response(),
+        };
+    }
+    if action == "wifi_repeater.disconnect" {
+        let rep = app.inner.wifi_repeater.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            rep.lock()
+                .map_err(|_| "repeater lock poisoned".to_owned())
+                .and_then(|mut g| g.disconnect())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("repeater task failed: {e}")));
+        return match res {
+            Ok(view) => control_ok(action, view),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok":false,"action":action,"error":{"code":"repeater_failed","message":err}})),
             )
                 .into_response(),
         };
@@ -3348,6 +3629,226 @@ async fn adblock_test_post(
     task_app_reply(StatusCode::OK, store.check_domain(&input.domain))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepeaterSavedDeleteInput {
+    ssid: String,
+}
+
+async fn ui_theme_get(State(app): State<App>) -> Response {
+    let store = app.inner.ui_theme.lock().await;
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(store.view()),
+    )
+        .into_response()
+}
+
+async fn ui_theme_post(
+    State(app): State<App>,
+    Json(input): Json<crate::ui_theme::UpdateInput>,
+) -> Response {
+    let mut store = app.inner.ui_theme.lock().await;
+    match store.update(input) {
+        Ok(view) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(view),
+        )
+            .into_response(),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "ui_theme_failed", "message": err}),
+        ),
+    }
+}
+
+async fn ui_theme_wallpaper_get(State(app): State<App>) -> Response {
+    let store = app.inner.ui_theme.lock().await;
+    match store.read_wallpaper() {
+        Some((bytes, mime)) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(&mime)
+                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn ui_theme_wallpaper_post(State(app): State<App>, bytes: axum::body::Bytes) -> Response {
+    let mut store = app.inner.ui_theme.lock().await;
+    match store.save_wallpaper(&bytes) {
+        Ok(view) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(view),
+        )
+            .into_response(),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "wallpaper_upload_failed", "message": err}),
+        ),
+    }
+}
+
+async fn powerbank_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let store = app.inner.powerbank.lock().await;
+    task_app_reply(StatusCode::OK, store.status_view())
+}
+
+async fn powerbank_config_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<crate::u50_powerbank::UpdateInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut store = app.inner.powerbank.lock().await;
+    match store.update(input) {
+        Ok(mut view) => {
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "powerbank_failed", "message": err}),
+        ),
+    }
+}
+
+async fn wifi_repeater_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rep = app.inner.wifi_repeater.clone();
+    let view = tokio::task::spawn_blocking(move || {
+        rep.lock().map(|g| g.status_view()).unwrap_or_else(|_| json!({}))
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+    task_app_reply(StatusCode::OK, view)
+}
+
+async fn wifi_repeater_scan_post(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rep = app.inner.wifi_repeater.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        rep.lock()
+            .map_err(|_| "repeater lock poisoned".to_owned())
+            .and_then(|mut g| g.scan())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("scan failed: {e}")));
+    match res {
+        Ok(view) => task_app_reply(StatusCode::OK, view),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "repeater_scan_failed", "message": err}),
+        ),
+    }
+}
+
+async fn wifi_repeater_config_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<crate::wifi_repeater::UpdateInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rep = app.inner.wifi_repeater.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        rep.lock()
+            .map_err(|_| "repeater lock poisoned".to_owned())
+            .and_then(|mut g| g.update(input))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("repeater update failed: {e}")));
+    match res {
+        Ok(mut view) => {
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "repeater_failed", "message": err}),
+        ),
+    }
+}
+
+async fn wifi_repeater_disconnect_post(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rep = app.inner.wifi_repeater.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        rep.lock()
+            .map_err(|_| "repeater lock poisoned".to_owned())
+            .and_then(|mut g| g.disconnect())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("repeater disconnect failed: {e}")));
+    match res {
+        Ok(mut view) => {
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "repeater_failed", "message": err}),
+        ),
+    }
+}
+
+async fn wifi_repeater_saved_delete_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<RepeaterSavedDeleteInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rep = app.inner.wifi_repeater.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        rep.lock()
+            .map_err(|_| "repeater lock poisoned".to_owned())
+            .and_then(|mut g| g.delete_saved(&input.ssid))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("delete saved failed: {e}")));
+    match res {
+        Ok(view) => task_app_reply(StatusCode::OK, view),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "repeater_failed", "message": err}),
+        ),
+    }
+}
+
 async fn tasks_get(State(app): State<App>, headers: HeaderMap) -> Response {
     if !webshell_auth(&app, &headers, false).await {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -3852,14 +4353,18 @@ mod tests {
     #[test]
     fn capability_controls_match_complete_legacy_count() {
         let controls = capability_controls();
-        assert_eq!(controls.len(), 96);
-        assert_eq!(controls.iter().copied().collect::<HashSet<_>>().len(), 96);
+        assert_eq!(controls.len(), 100);
+        assert_eq!(controls.iter().copied().collect::<HashSet<_>>().len(), 100);
         for action in [
             "hosts.status",
             "hosts.save",
             "hosts.restore",
             "adblock.status",
             "adblock.set_enabled",
+            "wifi_repeater.status",
+            "wifi_repeater.scan",
+            "wifi_repeater.set",
+            "wifi_repeater.disconnect",
         ] {
             assert!(controls.contains(&action));
         }
