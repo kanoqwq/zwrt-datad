@@ -761,6 +761,26 @@ export function ShellPage() {
             </Button>
           </Group>
         </Group>
+        <Group gap={6} wrap="wrap">
+          {[
+            ["路由表", "ip route\r"],
+            ["网卡 IP", "ip -br addr\r"],
+            ["内存", "free -m\r"],
+            ["磁盘", "df -h\r"],
+            ["进程", "ps\r"],
+            ["内核日志", "dmesg | tail -n 30\r"],
+          ].map(([label, cmd]) => (
+            <Button
+              key={label}
+              size="compact-xs"
+              variant="light"
+              disabled={!ready}
+              onClick={() => send(cmd)}
+            >
+              {label}
+            </Button>
+          ))}
+        </Group>
         <div
           ref={mount}
           className="terminal-container"

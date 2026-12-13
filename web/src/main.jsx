@@ -76,9 +76,11 @@ import {
   ChartNoAxesCombined,
   Check,
   ChevronRight,
+  Cpu,
   Database,
   FileClock,
   FolderOpen,
+  Gauge,
   Globe,
   HardDrive,
   History,
@@ -88,11 +90,13 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Nfc,
   Radio,
   RefreshCw,
   Repeat,
   Shield,
   ShieldAlert,
+  SlidersHorizontal,
   ShieldBan,
   Sun,
   Terminal,
@@ -151,6 +155,11 @@ const loadBattery = () => import("./battery-page.jsx");
 const loadPowerbank = () => import("./powerbank-page.jsx");
 const loadAdblock = () => import("./adblock-page.jsx");
 const loadRepeater = () => import("./repeater-page.jsx");
+const loadSpeedtest = () => import("./speedtest-page.jsx");
+const loadTtl = () => import("./ttl-page.jsx");
+const loadCpu = () => import("./cpu-page.jsx");
+const loadNfc = () => import("./nfc-page.jsx");
+const loadProxy = () => import("./proxy-page.jsx");
 const loadTools = () => import("./device-tools.jsx");
 const pagePrefetchers = {
   overview: loadOverview,
@@ -161,6 +170,7 @@ const pagePrefetchers = {
   apn: loadApn,
   wifi: loadWifi,
   repeater: loadRepeater,
+  nfc: loadNfc,
   clients: loadClients,
   signal: loadSignal,
   efs: loadEfs,
@@ -168,9 +178,12 @@ const pagePrefetchers = {
   settings: loadSettings,
   cellular: loadSettings,
   lan: loadSettings,
+  ttl: loadTtl,
   usage: loadSettings,
   traffic: loadSettings,
+  speedtest: loadSpeedtest,
   device: loadSettings,
+  cpu: loadCpu,
   tasks: loadAutomation,
   activity: loadAutomation,
   recovery: loadAutomation,
@@ -181,6 +194,7 @@ const pagePrefetchers = {
   powerbank: loadPowerbank,
   adblock: loadAdblock,
   shell: loadTools,
+  proxy: loadProxy,
   ota: loadTools,
   oem: loadTools,
   password: loadTools,
@@ -229,6 +243,11 @@ const BatteryPage = lazyExport(loadBattery, "BatteryPage");
 const PowerbankPage = lazyExport(loadPowerbank, "PowerbankPage");
 const AdblockPage = lazyExport(loadAdblock, "AdblockPage");
 const RepeaterPage = lazyExport(loadRepeater, "RepeaterPage");
+const SpeedtestPage = lazyExport(loadSpeedtest, "SpeedtestPage");
+const TtlPage = lazyExport(loadTtl, "TtlPage");
+const CpuPage = lazyExport(loadCpu, "CpuPage");
+const NfcPage = lazyExport(loadNfc, "NfcPage");
+const ProxyPage = lazyExport(loadProxy, "ProxyPage");
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem", "Password"].map((name) => [
     name.toLowerCase(),
@@ -289,18 +308,23 @@ const pages = [
     ["apn", "APN 管理", Network],
     ["wifi", "热点设置", Wifi],
     ["repeater", "Wi-Fi 中继", Repeat],
+    ["nfc", "NFC 一碰连", Nfc],
     ["clients", "已连设备", Users],
     ["cellular", "蜂窝网络", Radio],
     ["lan", "LAN 设置", Cable],
+    ["ttl", "蜂窝 TTL 与网络性能", SlidersHorizontal],
     ["adblock", "DNS 广告过滤", ShieldBan],
     ["traffic", "流量管理", ChartNoAxesCombined],
     ["usage", "历史流量统计", History],
+    ["speedtest", "测速中心（跑满了吗）", Gauge],
     ["device", "设备信息", Info],
+    ["cpu", "CPU 与温控管理", Cpu],
     ["forward", "短信转发", MessageSquare],
     ["tasks", "定时任务", FileClock],
     ["activity", "通知与执行记录", History],
     ["recovery", "断网自动恢复", RefreshCw],
     ["shell", "Root Shell", Terminal],
+    ["proxy", "HTTP 代理调试", Globe],
     ["ota", "datad 更新", HardDrive],
     ["nms", "NMS 远程管理", Globe],
     ["oem", "官方后台避让", Shield],
@@ -325,6 +349,7 @@ function PageContent({ page }) {
     apn: ApnPage,
     wifi: WifiPage,
     repeater: RepeaterPage,
+    nfc: NfcPage,
     clients: ClientsPage,
     signal: SignalPage,
     forward: ForwardPage,
@@ -333,6 +358,10 @@ function PageContent({ page }) {
     battery: BatteryPage,
     powerbank: PowerbankPage,
     adblock: AdblockPage,
+    speedtest: SpeedtestPage,
+    ttl: TtlPage,
+    cpu: CpuPage,
+    proxy: ProxyPage,
     ...settingsPages,
     ...automationPages,
     ...toolsPages,
@@ -1241,12 +1270,11 @@ function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
     reorderPinnedNav,
     resetPinnedNav,
   };
-  const hasDevui = (connection?.capabilities?.controls ?? []).includes(
-    "devui.status",
-  );
-  const hasPowerbank = (connection?.capabilities?.controls ?? []).includes(
-    "powerbank.status",
-  );
+  const controls = connection?.capabilities?.controls ?? [];
+  const hasDevui = controls.includes("devui.status");
+  const hasPowerbank = controls.includes("powerbank.status");
+  const hasNfc =
+    controls.includes("device.options.status") && controls.includes("nfc.set");
   const pageById = useMemo(
     () => Object.fromEntries(pages.map((p) => [p.id, p])),
     [],
@@ -1255,7 +1283,12 @@ function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
     .map((id) => pageById[id])
     .filter(Boolean);
   const pinnedNavItems = pinnedNav
-    .filter((id) => (id !== "devui" || hasDevui) && (id !== "powerbank" || hasPowerbank))
+    .filter(
+      (id) =>
+        (id !== "devui" || hasDevui) &&
+        (id !== "powerbank" || hasPowerbank) &&
+        (id !== "nfc" || hasNfc),
+    )
     .map((id) => pageById[id])
     .filter(Boolean);
   const settingsNavItem = pageById.settings;

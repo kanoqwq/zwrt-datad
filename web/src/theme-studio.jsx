@@ -58,6 +58,7 @@ export const DEFAULT_THEME_PREFS = {
   bgDim: 16, // 0..70 (%)
   glassSaturate: 170, // 100..240 (%)
   textBrightness: 100, // 70..180 (%)
+  pollTier: "standard", // "fast" (3s) | "standard" (5s) | "eco" (10s)
 };
 
 export function normalizeHex(raw) {
@@ -228,6 +229,9 @@ export function sanitizeThemePrefs(parsed) {
           : DEFAULT_THEME_PREFS.textBrightness,
       ),
     ),
+    pollTier: ["fast", "standard", "eco"].includes(parsed.pollTier)
+      ? parsed.pollTier
+      : DEFAULT_THEME_PREFS.pollTier,
   };
 }
 
@@ -293,6 +297,7 @@ export function toServerThemePayload(prefs, extra = {}) {
     bgDim: prefs.bgDim,
     glassSaturate: prefs.glassSaturate,
     textBrightness: prefs.textBrightness,
+    pollTier: prefs.pollTier,
     ...extra,
   };
 }
@@ -326,6 +331,7 @@ export function isGlassActive(prefs) {
 export function applyThemePrefsToDom(prefs) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
+  root.dataset.pollTier = prefs.pollTier || "standard";
   const scale = generateBrandScale(prefs.accent);
   const [r, g, b] = hexToRgb(scale[6]);
   const [r5, g5, b5] = hexToRgb(scale[5]);
@@ -1016,6 +1022,34 @@ export function ThemeStudioDrawer({
               )}
             </>
           )}
+        </Stack>
+
+        <Divider />
+
+        <Stack gap="xs">
+          <Group justify="space-between">
+            <Text size="xs" fw={600} c="dimmed">
+              数据刷新档位
+            </Text>
+            <Text size="xs" c="dimmed">
+              {prefs.pollTier === "fast"
+                ? "快（3 秒）"
+                : prefs.pollTier === "eco"
+                  ? "省电（10 秒）"
+                  : "标准（5 秒）"}
+            </Text>
+          </Group>
+          <SegmentedControl
+            size="xs"
+            fullWidth
+            value={prefs.pollTier || "standard"}
+            onChange={(v) => patch({ pollTier: v })}
+            data={[
+              { label: "快 · 3s", value: "fast" },
+              { label: "标准 · 5s", value: "standard" },
+              { label: "省电 · 10s", value: "eco" },
+            ]}
+          />
         </Stack>
 
         <Divider />

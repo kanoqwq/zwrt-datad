@@ -28,9 +28,11 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Cpu,
   Database,
   FileClock,
   FolderOpen,
+  Gauge,
   Globe,
   GripVertical,
   HardDrive,
@@ -41,6 +43,7 @@ import {
   MessageSquare,
   Monitor,
   Network,
+  Nfc,
   Pin,
   Radio,
   RefreshCw,
@@ -48,6 +51,7 @@ import {
   Settings,
   Shield,
   ShieldBan,
+  SlidersHorizontal,
   Terminal,
   Usb,
   Users,
@@ -87,19 +91,23 @@ export const SETTINGS_GROUPS = [
     [
       ["wifi", "热点设置", Wifi],
       ["repeater", "Wi-Fi 中继", Repeat],
+      ["nfc", "NFC 一碰连", Nfc],
       ["clients", "已连设备", Users],
       ["cellular", "蜂窝网络", Radio],
       ["apn", "APN 管理", Network],
       ["lan", "LAN / DHCP / MTU", Cable],
+      ["ttl", "蜂窝 TTL 与网络性能", SlidersHorizontal],
       ["adblock", "DNS 广告过滤", ShieldBan],
       ["traffic", "流量管理", ChartNoAxesCombined],
       ["usage", "历史流量统计", History],
+      ["speedtest", "测速中心（跑满了吗）", Gauge],
     ],
   ],
   [
     "设备与自动化",
     [
       ["device", "设备信息", Info],
+      ["cpu", "CPU 与温控管理", Cpu],
       ["battery", "电池监控与曲线", BatteryCharging],
       ["powerbank", "USB-A 供电管理", Usb],
       ["forward", "短信转发", MessageSquare],
@@ -112,6 +120,7 @@ export const SETTINGS_GROUPS = [
     "管理工具",
     [
       ["shell", "Root Shell", Terminal],
+      ["proxy", "HTTP 代理调试", Globe],
       ["ota", "datad 更新", HardDrive],
       ["efs", "EFS 管理器", FolderOpen],
       ["nv", "NV 工具", Database],
@@ -241,15 +250,19 @@ export function SettingsPage() {
   const reorderRef = useRef(reorderPinnedNav);
   reorderRef.current = reorderPinnedNav;
   const [dragState, setDragState] = useState({ id: null, x: 0, y: 0 });
-  const hasDevui = (connection?.capabilities?.controls ?? []).includes(
-    "devui.status",
-  );
-  const hasPowerbank = (connection?.capabilities?.controls ?? []).includes(
-    "powerbank.status",
-  );
+  const controls = connection?.capabilities?.controls ?? [];
+  const hasDevui = controls.includes("devui.status");
+  const hasPowerbank = controls.includes("powerbank.status");
+  const hasNfc =
+    controls.includes("device.options.status") && controls.includes("nfc.set");
 
   const visiblePinned = pinnedNav
-    .filter((id) => (id !== "devui" || hasDevui) && (id !== "powerbank" || hasPowerbank))
+    .filter(
+      (id) =>
+        (id !== "devui" || hasDevui) &&
+        (id !== "powerbank" || hasPowerbank) &&
+        (id !== "nfc" || hasNfc),
+    )
     .map((id) => SETTINGS_ITEM_BY_ID[id])
     .filter(Boolean);
   const visibleIds = visiblePinned.map((x) => x.id);
@@ -562,7 +575,8 @@ export function SettingsPage() {
                 .filter(
                   ([id]) =>
                     (id !== "devui" || hasDevui) &&
-                    (id !== "powerbank" || hasPowerbank),
+                    (id !== "powerbank" || hasPowerbank) &&
+                    (id !== "nfc" || hasNfc),
                 )
                 .map(([id, label, Icon]) => {
                   const pinned = pinnedNav.includes(id);
@@ -1537,8 +1551,19 @@ export function DevicePage() {
   const api = usePageApi(),
     { ask } = useServices(),
     op = useOperation(),
-    resource = useResource(() => api.request("/state"), [], 5000),
-    s = resource.data,
+    resource = useResource(
+      async () => {
+        const [state, opts] = await Promise.all([
+          api.request("/state"),
+          api.control("device.options.status").catch(() => null),
+        ]);
+        return { state, opts };
+      },
+      [],
+      5000,
+    ),
+    s = resource.data?.state,
+    opts = resource.data?.opts,
     d = s?.device ?? {},
     system = s?.system ?? {},
     b = s?.battery ?? {};
@@ -1553,6 +1578,23 @@ export function DevicePage() {
       await op.run(() => api.control("device.reboot"), {
         write: true,
         message: "重启请求已提交，等待设备恢复",
+      });
+  }
+  async function poweroff() {
+    if (
+      await ask({
+        title: "关闭设备电源？",
+        body: (
+          <Text size="sm">
+            设备将彻底关机，需要手动按机身电源键才能重新开机。
+          </Text>
+        ),
+        confirm: "确认关机",
+      })
+    )
+      await op.run(() => api.control("device.poweroff"), {
+        write: true,
+        message: "关机请求已提交，设备正在关机",
       });
   }
   return (
@@ -1615,6 +1657,10 @@ export function DevicePage() {
               ["IMEI", s?.modem?.imei || system.imei],
               ["ICCID", s?.sim?.iccid],
               ["IMSI", s?.sim?.imsi],
+              [
+                "官方 FOTA 状态",
+                opts?.fota_status_valid ? opts.fota_status : null,
+              ],
             ]}
           />
           <Group mt="lg">
@@ -1625,6 +1671,14 @@ export function DevicePage() {
               onClick={reboot}
             >
               重启设备
+            </Button>
+            <Button
+              variant="subtle"
+              color="red"
+              loading={op.busy}
+              onClick={poweroff}
+            >
+              关闭电源
             </Button>
           </Group>
         </Panel>

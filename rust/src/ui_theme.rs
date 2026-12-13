@@ -50,6 +50,8 @@ pub struct UiTheme {
     pub glass_saturate: u16,
     #[serde(default = "default_text_brightness")]
     pub text_brightness: u16,
+    #[serde(default = "default_poll_tier")]
+    pub poll_tier: String,
 }
 
 fn default_color_scheme() -> String {
@@ -82,6 +84,9 @@ fn default_glass_saturate() -> u16 {
 fn default_text_brightness() -> u16 {
     100
 }
+fn default_poll_tier() -> String {
+    "standard".to_owned()
+}
 
 impl Default for UiTheme {
     fn default() -> Self {
@@ -100,6 +105,7 @@ impl Default for UiTheme {
             bg_dim: default_bg_dim(),
             glass_saturate: default_glass_saturate(),
             text_brightness: default_text_brightness(),
+            poll_tier: default_poll_tier(),
         }
     }
 }
@@ -119,6 +125,7 @@ pub struct UpdateInput {
     pub bg_dim: Option<i32>,
     pub glass_saturate: Option<i32>,
     pub text_brightness: Option<i32>,
+    pub poll_tier: Option<String>,
     pub clear_wallpaper: Option<bool>,
 }
 
@@ -189,6 +196,9 @@ fn sanitize_theme(t: &mut UiTheme) {
     t.bg_dim = t.bg_dim.clamp(0, 70);
     t.glass_saturate = t.glass_saturate.clamp(100, 240);
     t.text_brightness = t.text_brightness.clamp(70, 180);
+    if !matches!(t.poll_tier.as_str(), "fast" | "standard" | "eco") {
+        t.poll_tier = default_poll_tier();
+    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -254,6 +264,7 @@ impl Store {
             "bgDim": self.theme.bg_dim,
             "glassSaturate": self.theme.glass_saturate,
             "textBrightness": self.theme.text_brightness,
+            "pollTier": self.theme.poll_tier,
         })
     }
 
@@ -296,6 +307,9 @@ impl Store {
         }
         if let Some(v) = input.text_brightness {
             next.text_brightness = v.clamp(70, 180) as u16;
+        }
+        if let Some(v) = input.poll_tier {
+            next.poll_tier = v.trim().to_ascii_lowercase();
         }
         if input.clear_wallpaper == Some(true) {
             let _ = fs::remove_file(&self.wallpaper_path);

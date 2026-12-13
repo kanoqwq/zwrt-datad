@@ -32,11 +32,12 @@ const SECURITY = [
 const canonical = (s) =>
   s === "psk2+ccmp" ? "psk2" : s === "psk-mixed+tkip+ccmp" ? "psk-mixed" : s;
 async function loadWifi(api) {
-  const [state, wifi] = await Promise.all([
+  const [state, wifi, opts] = await Promise.all([
     api.request("/state"),
     api.control("wifi.status"),
+    api.control("device.options.status").catch(() => null),
   ]);
-  return { state, wifi };
+  return { state, wifi, opts };
 }
 export function WifiPage() {
   const api = usePageApi(),
@@ -72,7 +73,17 @@ export function WifiPage() {
     );
   }
   const state = resource.data?.state,
-    wifi = resource.data?.wifi;
+    wifi = resource.data?.wifi,
+    opts = resource.data?.opts;
+  const SLEEP_OPTIONS = [
+    { value: "-1", label: "永不休眠" },
+    { value: "300", label: "5 分钟" },
+    { value: "600", label: "10 分钟" },
+    { value: "1200", label: "20 分钟" },
+    { value: "1800", label: "30 分钟" },
+    { value: "3600", label: "1 小时" },
+    { value: "7200", label: "2 小时" },
+  ];
   return (
     <Stack>
       <LoadState resource={resource}>
@@ -108,6 +119,28 @@ export function WifiPage() {
                     { enabled },
                     (r) =>
                       r.state.wlan?.band_steering_enabled === (enabled ? 1 : 0),
+                  );
+                }}
+              />
+            )}
+            {opts?.wifi_sleep_valid && (
+              <Select
+                label="Wi-Fi 无连接自动休眠"
+                description="所有终端断开超过设定时长后自动关闭 Wi-Fi 省电"
+                maw={260}
+                value={String(opts.wifi_sleep_seconds)}
+                disabled={op.busy || state?.wlan?.enabled !== 1}
+                data={SLEEP_OPTIONS}
+                onChange={(value) => {
+                  if (!value) return;
+                  const seconds = Number(value);
+                  void op.run(
+                    async () => {
+                      await api.control("sleep.set", { seconds });
+                      const next = await loadWifi(api);
+                      resource.setData(next);
+                    },
+                    { write: true, message: "Wi-Fi 自动休眠时间已更新" },
                   );
                 }}
               />

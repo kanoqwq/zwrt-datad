@@ -29,6 +29,8 @@ export function usePageApi() {
       get generation() {
         return scope.generation;
       },
+      url: (path) => new URL(path.replace(/^\//, ""), api.base).toString(),
+      token: () => api.token || "",
       check,
       transaction: async (key, work) => {
         check();
@@ -110,7 +112,12 @@ export function useResource(load, deps = [], interval = 0) {
       timer;
     async function tick() {
       if (!document.hidden) await refresh();
-      if (!cancelled && interval) timer = setTimeout(tick, interval);
+      if (!cancelled && interval) {
+        const tier = document.documentElement?.dataset?.pollTier;
+        const scale = tier === "fast" ? 0.6 : tier === "eco" ? 2.0 : 1.0;
+        const ms = Math.max(1500, Math.round(interval * scale));
+        timer = setTimeout(tick, ms);
+      }
     }
     void tick();
     return () => {
