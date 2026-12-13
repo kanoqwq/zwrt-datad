@@ -80,7 +80,6 @@ import {
   Database,
   FileClock,
   FolderOpen,
-  Gauge,
   Globe,
   HardDrive,
   History,
@@ -155,7 +154,6 @@ const loadBattery = () => import("./battery-page.jsx");
 const loadPowerbank = () => import("./powerbank-page.jsx");
 const loadAdblock = () => import("./adblock-page.jsx");
 const loadRepeater = () => import("./repeater-page.jsx");
-const loadSpeedtest = () => import("./speedtest-page.jsx");
 const loadTtl = () => import("./ttl-page.jsx");
 const loadCpu = () => import("./cpu-page.jsx");
 const loadNfc = () => import("./nfc-page.jsx");
@@ -180,7 +178,6 @@ const pagePrefetchers = {
   ttl: loadTtl,
   usage: loadSettings,
   traffic: loadSettings,
-  speedtest: loadSpeedtest,
   device: loadSettings,
   cpu: loadCpu,
   tasks: loadAutomation,
@@ -241,7 +238,6 @@ const BatteryPage = lazyExport(loadBattery, "BatteryPage");
 const PowerbankPage = lazyExport(loadPowerbank, "PowerbankPage");
 const AdblockPage = lazyExport(loadAdblock, "AdblockPage");
 const RepeaterPage = lazyExport(loadRepeater, "RepeaterPage");
-const SpeedtestPage = lazyExport(loadSpeedtest, "SpeedtestPage");
 const TtlPage = lazyExport(loadTtl, "TtlPage");
 const CpuPage = lazyExport(loadCpu, "CpuPage");
 const NfcPage = lazyExport(loadNfc, "NfcPage");
@@ -313,7 +309,6 @@ const pages = [
     ["adblock", "DNS 广告过滤", ShieldBan],
     ["traffic", "流量管理", ChartNoAxesCombined],
     ["usage", "历史流量统计", History],
-    ["speedtest", "测速中心（跑满了吗）", Gauge],
     ["device", "设备信息", Info],
     ["cpu", "CPU 与温控管理", Cpu],
     ["forward", "短信转发", MessageSquare],
@@ -354,7 +349,6 @@ function PageContent({ page }) {
     battery: BatteryPage,
     powerbank: PowerbankPage,
     adblock: AdblockPage,
-    speedtest: SpeedtestPage,
     ttl: TtlPage,
     cpu: CpuPage,
     ...settingsPages,

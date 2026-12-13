@@ -82,7 +82,6 @@ pub(crate) struct Inner {
     schedule: Arc<Mutex<Schedule>>,
     tasks: Arc<Mutex<TaskSchedule>>,
     speedtest: Arc<Mutex<SpeedTest>>,
-    full_speed: Arc<Mutex<crate::full_speed::FullSpeedManager>>,
     ttl: Mutex<crate::ttl::TtlStore>,
     cpu_tune: Mutex<crate::cpu_tune::CpuTuneStore>,
     sms_forward: Arc<Mutex<Forwarder>>,
@@ -564,7 +563,6 @@ impl App {
                     crate::wifi_repeater::Store::load(&data_dir),
                 )),
                 hosts: Mutex::new(crate::hosts::Manager::new(&data_dir)),
-                full_speed: Arc::new(Mutex::new(crate::full_speed::FullSpeedManager::load(&data_dir))),
                 ttl: Mutex::new(crate::ttl::TtlStore::load(&data_dir)),
                 cpu_tune: Mutex::new(crate::cpu_tune::CpuTuneStore::load(&data_dir)),
                 _data_dir: data_dir,
@@ -1236,20 +1234,6 @@ impl App {
                 "/cloud/app/quick-connect",
                 post(cloud_app_quick_connect).layer(RequestBodyLimitLayer::new(4096)),
             )
-            .route("/full-speed", get(full_speed_get))
-            .route(
-                "/full-speed/profiles",
-                post(full_speed_profiles_post).layer(RequestBodyLimitLayer::new(128 * 1024)),
-            )
-            .route(
-                "/full-speed/start",
-                post(full_speed_start_post).layer(RequestBodyLimitLayer::new(8192)),
-            )
-            .route(
-                "/full-speed/stop",
-                post(full_speed_stop_post).layer(RequestBodyLimitLayer::new(512)),
-            )
-            .route("/speedtest/lan", get(speedtest_lan_get))
             .route(
                 "/ttl",
                 get(ttl_get)
@@ -4274,146 +4258,6 @@ async fn ota_update(State(app): State<App>) -> Response {
     )
         .into_response()
 }
-async fn full_speed_get(State(app): State<App>) -> Response {
-    let view = app.inner.full_speed.lock().await.status_view();
-    (StatusCode::OK, Json(view)).into_response()
-}
-
-async fn full_speed_profiles_post(
-    State(app): State<App>,
-    Json(cfg): Json<crate::full_speed::SpeedProfilesConfig>,
-) -> Response {
-    let mut guard = app.inner.full_speed.lock().await;
-    match guard.save_profiles(cfg) {
-        Ok(_) => (StatusCode::OK, Json(guard.status_view())).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": error})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct FullSpeedStartBody {
-    profile_id: Option<u32>,
-    single_url: Option<String>,
-    mode: Option<crate::full_speed::FullSpeedMode>,
-    duration_ms: Option<u64>,
-    unlimited: Option<bool>,
-}
-
-async fn full_speed_start_post(
-    State(app): State<App>,
-    Json(body): Json<FullSpeedStartBody>,
-) -> Response {
-    let mode = body.mode.unwrap_or(crate::full_speed::FullSpeedMode::Download);
-    let unlimited = body.unlimited.unwrap_or(false);
-    let duration_ms = body.duration_ms.unwrap_or(30_000);
-    let profile = if let Some(raw_url) = body.single_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match crate::full_speed::validate_speed_url(raw_url) {
-            Ok(url) => crate::full_speed::SpeedProfile {
-                id: 0,
-                name: "自定义外网测速".into(),
-                download_urls: vec![url.clone()],
-                upload_urls: Vec::new(),
-                download_endpoints: vec![crate::full_speed::SpeedEndpoint {
-                    url,
-                    method: "GET".into(),
-                    headers: std::collections::BTreeMap::new(),
-                }],
-                upload_endpoints: Vec::new(),
-            },
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"ok": false, "error": e})),
-                )
-                    .into_response();
-            }
-        }
-    } else {
-        let guard = app.inner.full_speed.lock().await;
-        let cfg = guard.profiles();
-        let wanted = body.profile_id.unwrap_or(cfg.selected_profile_id);
-        match cfg
-            .profiles
-            .iter()
-            .find(|p| p.id == wanted)
-            .or_else(|| cfg.profiles.first())
-            .cloned()
-        {
-            Some(p) => p,
-            None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"ok": false, "error": "请先导入或添加测速配置"})),
-                )
-                    .into_response();
-            }
-        }
-    };
-    match crate::full_speed::FullSpeedManager::start(
-        app.inner.full_speed.clone(),
-        profile,
-        mode,
-        duration_ms,
-        unlimited,
-    )
-    .await
-    {
-        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": error})),
-        )
-            .into_response(),
-    }
-}
-
-async fn full_speed_stop_post(State(app): State<App>) -> Response {
-    let view = crate::full_speed::FullSpeedManager::stop(app.inner.full_speed.clone()).await;
-    (StatusCode::OK, Json(view)).into_response()
-}
-
-#[derive(Deserialize)]
-struct LanSpeedQuery {
-    chunks: Option<u32>,
-}
-
-async fn speedtest_lan_get(Query(q): Query<LanSpeedQuery>) -> Response {
-    // Each chunk is 8 MiB (matching UFI-TOOLS / SpeedtestScreen.kt: 4/16/64/128 chunks).
-    let chunks = q.chunks.unwrap_or(16).clamp(1, 128) as u64;
-    let total_bytes = chunks * 8 * 1024 * 1024;
-    let block_size: usize = 64 * 1024;
-    let blocks = (total_bytes / block_size as u64) as usize;
-    // Pre-filled pseudo-random non-compressible 64 KiB block reused across the stream.
-    let mut seed: u32 = 0x9e37_79b9;
-    let mut buf = vec![0u8; block_size];
-    for b in &mut buf {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        *b = (seed >> 24) as u8;
-    }
-    let block = axum::body::Bytes::from(buf);
-    let stream = futures_util::stream::unfold(0usize, move |sent| {
-        let block = block.clone();
-        async move {
-            if sent >= blocks {
-                None
-            } else {
-                Some((Ok::<axum::body::Bytes, std::io::Error>(block), sent + 1))
-            }
-        }
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, total_bytes.to_string())
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(axum::body::Body::from_stream(stream))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
 async fn ttl_get(State(app): State<App>) -> Response {
     let view = app.inner.ttl.lock().await.view();
     (StatusCode::OK, Json(view)).into_response()

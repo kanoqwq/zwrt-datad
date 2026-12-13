@@ -14,7 +14,6 @@ mod cooling;
 mod cpu_tune;
 mod efs;
 mod extra_wifi;
-mod full_speed;
 mod hosts;
 mod identity;
 mod lan;

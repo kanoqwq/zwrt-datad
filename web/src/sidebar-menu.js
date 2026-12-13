@@ -14,7 +14,6 @@ export const PINNABLE_PAGE_IDS = new Set([
   "adblock",
   "traffic",
   "usage",
-  "speedtest",
   "device",
   "cpu",
   "battery",

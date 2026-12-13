@@ -32,7 +32,6 @@ import {
   Database,
   FileClock,
   FolderOpen,
-  Gauge,
   Globe,
   GripVertical,
   HardDrive,
@@ -100,7 +99,6 @@ export const SETTINGS_GROUPS = [
       ["adblock", "DNS 广告过滤", ShieldBan],
       ["traffic", "流量管理", ChartNoAxesCombined],
       ["usage", "历史流量统计", History],
-      ["speedtest", "测速中心（跑满了吗）", Gauge],
     ],
   ],
   [
