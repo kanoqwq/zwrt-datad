@@ -159,7 +159,6 @@ const loadSpeedtest = () => import("./speedtest-page.jsx");
 const loadTtl = () => import("./ttl-page.jsx");
 const loadCpu = () => import("./cpu-page.jsx");
 const loadNfc = () => import("./nfc-page.jsx");
-const loadProxy = () => import("./proxy-page.jsx");
 const loadTools = () => import("./device-tools.jsx");
 const pagePrefetchers = {
   overview: loadOverview,
@@ -194,7 +193,6 @@ const pagePrefetchers = {
   powerbank: loadPowerbank,
   adblock: loadAdblock,
   shell: loadTools,
-  proxy: loadProxy,
   ota: loadTools,
   oem: loadTools,
   password: loadTools,
@@ -247,7 +245,6 @@ const SpeedtestPage = lazyExport(loadSpeedtest, "SpeedtestPage");
 const TtlPage = lazyExport(loadTtl, "TtlPage");
 const CpuPage = lazyExport(loadCpu, "CpuPage");
 const NfcPage = lazyExport(loadNfc, "NfcPage");
-const ProxyPage = lazyExport(loadProxy, "ProxyPage");
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem", "Password"].map((name) => [
     name.toLowerCase(),
@@ -324,7 +321,6 @@ const pages = [
     ["activity", "通知与执行记录", History],
     ["recovery", "断网自动恢复", RefreshCw],
     ["shell", "Root Shell", Terminal],
-    ["proxy", "HTTP 代理调试", Globe],
     ["ota", "datad 更新", HardDrive],
     ["nms", "NMS 远程管理", Globe],
     ["oem", "官方后台避让", Shield],
@@ -361,7 +357,6 @@ function PageContent({ page }) {
     speedtest: SpeedtestPage,
     ttl: TtlPage,
     cpu: CpuPage,
-    proxy: ProxyPage,
     ...settingsPages,
     ...automationPages,
     ...toolsPages,

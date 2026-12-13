@@ -120,7 +120,6 @@ export const SETTINGS_GROUPS = [
     "管理工具",
     [
       ["shell", "Root Shell", Terminal],
-      ["proxy", "HTTP 代理调试", Globe],
       ["ota", "datad 更新", HardDrive],
       ["efs", "EFS 管理器", FolderOpen],
       ["nv", "NV 工具", Database],

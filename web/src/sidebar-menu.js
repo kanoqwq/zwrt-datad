@@ -24,7 +24,6 @@ export const PINNABLE_PAGE_IDS = new Set([
   "activity",
   "recovery",
   "shell",
-  "proxy",
   "ota",
   "efs",
   "nv",
