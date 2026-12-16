@@ -271,6 +271,42 @@ fn run_cmd_ignore(bin: &str, args: &[&str]) {
     let _ = Command::new(bin).args(args).output();
 }
 
+/// The OEM cellular watchdog does not know about our Wi-Fi upstream. Disable its
+/// trigger on repeater start (including boot adoption), and enable it on explicit
+/// repeater shutdown. Do not save to flash or change it during temporary reconnects.
+/// OEM configuration failures are logged, never allowed to abort repeater operations.
+fn set_oem_datastall_monitor(enabled: bool) {
+    let bin =
+        std::env::var("ZWRT_DATAD_U50_CFG_BIN").unwrap_or_else(|_| "/usr/bin/cfg".to_owned());
+    if !Path::new(&bin).is_file() {
+        return;
+    }
+    set_oem_datastall_monitor_best_effort(&bin, enabled);
+}
+
+fn set_oem_datastall_monitor_best_effort(bin: &str, enabled: bool) {
+    if let Err(err) = set_oem_datastall_monitor_with_cfg(bin, enabled) {
+        let target = if enabled { 1 } else { 0 };
+        eprintln!("Wi-Fi repeater: setting OEM datastall monitor to {target} failed (continuing): {err}");
+    }
+}
+
+fn set_oem_datastall_monitor_with_cfg(bin: &str, enabled: bool) -> Result<(), String> {
+    const KEY: &str = "zte_dst_datastall_monitor_switch";
+    let current = run_cmd(bin, &["get", KEY])?;
+    // Do not create an unsupported OEM key. Explicit shutdown always writes 1,
+    // including when it is already 1; startup avoids rewriting an existing 0.
+    if !matches!(current.trim(), "0" | "1") || (!enabled && current.trim() == "0") {
+        return Ok(());
+    }
+    let target = if enabled { "1" } else { "0" };
+    run_cmd(bin, &["set", &format!("{KEY}={target}")])?;
+    if run_cmd(bin, &["get", KEY])?.trim() != target {
+        return Err(format!("failed to set {KEY}={target}: readback mismatch"));
+    }
+    Ok(())
+}
+
 pub fn freq_to_band_channel(freq: u32) -> (&'static str, u32) {
     match freq {
         2412..=2472 => ("2.4G", (freq - 2407) / 5),
@@ -1851,6 +1887,7 @@ impl Store {
         if !self.config.enabled || self.config.ssid.trim().is_empty() || !is_available() {
             return;
         }
+        set_oem_datastall_monitor(false);
         if !is_boot_ready() {
             // Cold boot: wait for OEM wlan0 + bridge0 IP; the 8s reconcile task will pick it up.
             return;
@@ -1888,6 +1925,7 @@ impl Store {
 
     fn start_stack(&mut self, wait_briefly: bool) -> Result<(), String> {
         let wpa_conf = render_wpa_conf(&self.config)?;
+        set_oem_datastall_monitor(false);
         self.teardown_runtime(false);
         set_wlan_ssr_level("RELATED");
         ensure_sta_iface()?;
@@ -2018,6 +2056,7 @@ impl Store {
         if next.enabled {
             // Validate before committing
             render_wpa_conf(&next)?;
+            set_oem_datastall_monitor(false);
         }
 
         let need_restart = next.enabled
@@ -2039,8 +2078,7 @@ impl Store {
         self.save_config()?;
 
         if !self.config.enabled {
-            self.teardown_runtime(true);
-            self.last_error = None;
+            self.stop_stack();
         } else if need_restart {
             if let Err(err) = self.start_stack(true) {
                 self.last_error = Some(err.clone());
@@ -2055,9 +2093,15 @@ impl Store {
     pub fn disconnect(&mut self) -> Result<Value, String> {
         self.config.enabled = false;
         self.save_config()?;
-        self.teardown_runtime(true);
-        self.last_error = None;
+        self.stop_stack();
         Ok(self.status_view())
+    }
+
+    fn stop_stack(&mut self) {
+        // Restore cellular-only routing before turning the OEM watchdog back on.
+        self.teardown_runtime(true);
+        set_oem_datastall_monitor(true);
+        self.last_error = None;
     }
 
     pub fn delete_saved(&mut self, ssid: &str) -> Result<Value, String> {
@@ -2605,6 +2649,160 @@ fn clear_policy_rules_only() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    struct FakeOemCfg {
+        dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeOemCfg {
+        fn new(value: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "datad-repeater-cfg-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let bin = dir.join("cfg");
+            fs::write(
+                &bin,
+                r#"#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "$0.calls"
+case "$1:$2" in
+  get:zte_dst_datastall_monitor_switch) cat "$0.state" ;;
+  set:zte_dst_datastall_monitor_switch=0|set:zte_dst_datastall_monitor_switch=1)
+    if [ -f "$0.fail" ]; then echo 'write refused' >&2; exit 1; fi
+    if [ ! -f "$0.ignore" ]; then printf '%s\n' "${2#*=}" > "$0.state"; fi ;;
+  *) exit 2 ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.join("cfg.state"), value).unwrap();
+            Self { dir }
+        }
+
+        fn disable(&self) -> Result<(), String> {
+            self.set(false)
+        }
+
+        fn set(&self, enabled: bool) -> Result<(), String> {
+            set_oem_datastall_monitor_with_cfg(self.dir.join("cfg").to_str().unwrap(), enabled)
+        }
+
+        fn calls(&self) -> String {
+            fs::read_to_string(self.dir.join("cfg.calls")).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeOemCfg {
+        fn drop(&mut self) {
+            for name in ["cfg", "cfg.state", "cfg.calls", "cfg.fail", "cfg.ignore"] {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disables_oem_datastall_with_readback_without_flash_save() {
+        let cfg = FakeOemCfg::new("1\n");
+        cfg.disable().unwrap();
+        // Enabling again must read the key, but must not write an already-disabled key.
+        cfg.disable().unwrap();
+        assert_eq!(
+            cfg.calls(),
+            concat!(
+                "get zte_dst_datastall_monitor_switch\n",
+                "set zte_dst_datastall_monitor_switch=0\n",
+                "get zte_dst_datastall_monitor_switch\n",
+                "get zte_dst_datastall_monitor_switch\n",
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_disabled_or_unsupported_oem_datastall_untouched() {
+        for value in ["0\n", "\n"] {
+            let cfg = FakeOemCfg::new(value);
+            cfg.disable().unwrap();
+            assert_eq!(cfg.calls(), "get zte_dst_datastall_monitor_switch\n");
+        }
+        let unsupported = FakeOemCfg::new("\n");
+        unsupported.set(true).unwrap();
+        assert_eq!(unsupported.calls(), "get zte_dst_datastall_monitor_switch\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restores_oem_datastall_on_shutdown_even_if_already_enabled() {
+        let cfg = FakeOemCfg::new("1\n");
+        cfg.disable().unwrap();
+        cfg.set(true).unwrap();
+        cfg.set(true).unwrap();
+        assert_eq!(fs::read_to_string(cfg.dir.join("cfg.state")).unwrap(), "1\n");
+        assert_eq!(
+            cfg.calls(),
+            concat!(
+                "get zte_dst_datastall_monitor_switch\n",
+                "set zte_dst_datastall_monitor_switch=0\n",
+                "get zte_dst_datastall_monitor_switch\n",
+                "get zte_dst_datastall_monitor_switch\n",
+                "set zte_dst_datastall_monitor_switch=1\n",
+                "get zte_dst_datastall_monitor_switch\n",
+                "get zte_dst_datastall_monitor_switch\n",
+                "set zte_dst_datastall_monitor_switch=1\n",
+                "get zte_dst_datastall_monitor_switch\n",
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_oem_datastall_write_or_readback_failure() {
+        for enabled in [false, true] {
+            let initial = if enabled { "0\n" } else { "1\n" };
+            for marker in ["cfg.fail", "cfg.ignore"] {
+                let cfg = FakeOemCfg::new(initial);
+                fs::write(cfg.dir.join(marker), "").unwrap();
+                assert!(
+                    cfg.set(enabled).is_err(),
+                    "failure must not be treated as success: {marker}, enabled={enabled}"
+                );
+                assert_eq!(fs::read_to_string(cfg.dir.join("cfg.state")).unwrap(), initial);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oem_datastall_failures_do_not_abort_repeater_operations() {
+        for enabled in [false, true] {
+            let initial = if enabled { "0\n" } else { "1\n" };
+            for failure in ["cfg.fail", "cfg.ignore", "cfg.state"] {
+                let cfg = FakeOemCfg::new(initial);
+                if failure == "cfg.state" {
+                    // Simulate a failed cfg get as well as set and readback errors.
+                    fs::remove_file(cfg.dir.join(failure)).unwrap();
+                } else {
+                    fs::write(cfg.dir.join(failure), "").unwrap();
+                }
+                let bin = cfg.dir.join("cfg");
+                // The lifecycle-facing helper deliberately returns (), so OEM
+                // errors cannot propagate into start/stop or boot adoption.
+                set_oem_datastall_monitor_best_effort(bin.to_str().unwrap(), enabled);
+                assert!(cfg.calls().starts_with("get zte_dst_datastall_monitor_switch\n"));
+            }
+        }
+    }
 
     #[test]
     fn decodes_iw_utf8_ssid_and_parses_scan() {
