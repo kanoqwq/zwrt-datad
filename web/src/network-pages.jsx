@@ -1,3 +1,4 @@
+import { SignalGauge, SignalValue } from "./signal-metrics.jsx";
 import React, { useEffect, useRef, useState } from "react";
 import {
   Alert,
@@ -355,8 +356,8 @@ export function NeighborTable({ rows, net, onLock }) {
                 </Table.Td>
                 <Table.Td>{display(c.pci)}</Table.Td>
                 <Table.Td>{display(c.arfcn)}</Table.Td>
-                <Table.Td>{display(c.rsrp)}</Table.Td>
-                <Table.Td>{display(c.sinr)}</Table.Td>
+                <Table.Td><SignalValue metric="rsrp" value={c.rsrp}/></Table.Td>
+                <Table.Td><SignalValue metric="sinr" value={c.sinr}/></Table.Td>
                 <Table.Td>
                   {locked ? (
                     <Badge size="xs">已配置锁定</Badge>
@@ -706,6 +707,7 @@ export function ParamsPage() {
       <LoadState resource={resource}>
         <Panel
           title="当前服务小区"
+          className="serving-cell-panel"
           icon={Radio}
           right={
             <Group>
@@ -715,30 +717,14 @@ export function ParamsPage() {
           }
         >
           <Stack>
-            <InfoGrid
-              items={[
-                ["运营商", localizedOperator(state?.net)],
-                [
-                  "SIM",
-                  state?.sim?.current_slot
-                    ? `SIM ${state.sim.current_slot}`
-                    : null,
-                ],
-                [
-                  "网络质量",
-                  score === null ? null : `${score.toFixed(1)} / 10`,
-                ],
-                ["频段", cell?.band],
-                ["PCI", cell?.pci],
-                ["频道", cell?.arfcn],
-                ["Cell ID", cell?.cellId],
-                ["带宽", cell?.bandwidth],
-                ["RSRP", cell?.rsrp == null ? null : `${cell?.rsrp} dBm`],
-                ["RSRQ", cell?.rsrq == null ? null : `${cell?.rsrq} dB`],
-                ["SINR", cell?.sinr == null ? null : `${cell?.sinr} dB`],
-                ["RSSI", cell?.rssi == null ? null : `${cell?.rssi} dBm`],
-              ]}
-            />
+            <div className="serving-identity">
+              <div className="serving-operator"><span className="serving-operator-name">{localizedOperator(state?.net) || "等待驻网"}</span><span className="serving-sim">{state?.sim?.current_slot ? `SIM ${state.sim.current_slot}` : ""}</span></div>
+              <div className="serving-radio-id"><span className="serving-band">{display(cell?.band)}</span><span>PCI <strong>{display(cell?.pci)}</strong></span><span>频道 <strong>{display(cell?.arfcn)}</strong></span><span>带宽 <strong>{display(cell?.bandwidth)}</strong></span></div>
+            </div>
+            <div className="serving-gauges">
+              {["rsrp", "rsrq", "sinr", "rssi"].map(metric => <SignalGauge key={metric} metric={metric} value={cell?.[metric]}/>)}
+            </div>
+            <div className="serving-meta"><span>Cell ID <strong>{display(cell?.cellId)}</strong></span>{cell?.tac != null && <span>TAC <strong>{display(cell.tac)}</strong></span>}{score !== null && <span>参考评分 <strong>{score.toFixed(1)} / 10</strong></span>}<span className="serving-scale-note">分级仅供参考，不代表实际速率</span></div>
             {cell?.anchor && (
               <>
                 <Text size="xs" c="dimmed">
@@ -749,7 +735,7 @@ export function ParamsPage() {
                 />
               </>
             )}
-            <Group>
+            <Group gap={8} className="serving-actions">
               <Button
                 variant="light"
                 size="xs"

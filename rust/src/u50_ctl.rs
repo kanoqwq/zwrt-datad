@@ -232,6 +232,7 @@ pub const CONTROLS: &[&str] = &[
     "devui.restart",
     "devui.autostart.set",
     "devui.wallpaper.set",
+    "devui.wallpaper.get",
     "devui.nes.list",
     "devui.nes.upload",
     "devui.nes.delete",
@@ -244,6 +245,7 @@ pub const READ_ACTIONS: &[&str] = &[
     "wifi.dual_band_status",
     "device.options.status",
     "devui.status",
+    "devui.wallpaper.get",
     "devui.nes.list",
     "apn.list",
     "client.access",
@@ -1904,6 +1906,12 @@ impl Ctl {
             } else {
                 crate::u50_devui::unsupported_status()
             }),
+            "devui.wallpaper.get" if self.is_u50pro() => {
+                match tokio::task::spawn_blocking(crate::u50_devui::wallpaper_get).await {
+                    Ok(result) => result,
+                    Err(error) => Err(error.to_string()),
+                }
+            },
             "devui.nes.list" => Ok(if self.is_u50pro() {
                 crate::u50_devui::nes_list()
             } else {

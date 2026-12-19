@@ -43,7 +43,7 @@ export function ModemFeaturesPage() {
       const confirmed = await ask({
         title: restore ? "恢复基带特性配置" : "写入基带特性配置",
         body: <Stack gap="sm">
-          <Text size="sm">{restore ? "有原始备份时恢复备份；没有备份时移除对应配置。未接管的其他内容不会删除。" : "先备份当前内容，再写入配置并回读校验。"}完成后需要手动重启设备。</Text>
+          <Text size="sm">{restore ? "恢复操作前的原始内容；原本没有的配置文件会移除。已有文件若没有原始记录，将保留并提示。新增目录不会删除。" : "先备份当前内容，再写入配置并回读校验。"}完成后需要手动重启设备。</Text>
           <Alert color="orange">修改基带参数可能导致驻网、速率异常，甚至设备无法正常联网。特性方案源自「A弟」，写入后需要重启设备。</Alert>
           <ScrollArea.Autosize mah="45dvh" scrollbarSize={5}><Stack gap="sm">{targets.map((f) => <Stack key={f.id} gap={4}><Text size="sm" fw={600}>{f.label}</Text><Code style={{ overflowWrap: "anywhere" }}>{f.path}</Code>{!restore && <Text size="xs" c="dimmed">{f.hex.length / 2} 字节 · {f.hex.slice(0, 48)}{f.hex.length > 48 ? "…" : ""}</Text>}</Stack>)}</Stack></ScrollArea.Autosize>
         </Stack>,

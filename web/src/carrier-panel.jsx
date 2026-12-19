@@ -1,3 +1,4 @@
+import { SignalValue } from "./signal-metrics.jsx";
 import React from "react";
 import { Alert, Badge, Button, Stack, Table, Text } from "@mantine/core";
 import { Antenna } from "lucide-react";
@@ -59,7 +60,7 @@ function CarrierTable({ data }) {
                     ? "已配置"
                     : "未配置",
               ].map((v, i) => (
-                <Table.Td key={i}>{display(v)}</Table.Td>
+                <Table.Td key={i}>{i >= 3 && i <= 6 ? <SignalValue metric={["rsrp", "rsrq", "sinr", "rssi"][i-3]} value={v}/> : display(v)}</Table.Td>
               ))}
             </Table.Tr>
           ))}

@@ -438,11 +438,14 @@ async fn change_one(
         ));
     }
     let before = read(efs, feature).await?;
-    if restore && previous_record.is_none() && before.as_deref().is_some_and(|s| s != feature.hex) {
+    // Matching a recipe does not establish ownership: factory or third-party
+    // content can have exactly the same bytes. Never delete an existing file
+    // without a journal recording whether it existed before our first apply.
+    if restore && previous_record.is_none() && before.is_some() {
         return Err(fault(
             StatusCode::CONFLICT,
             "modem_feature_unmanaged",
-            "unmanaged custom EFS content has no original backup; inspect it in EFS manager first",
+            "existing EFS content has no original record; left unchanged, inspect it in EFS manager first",
         ));
     }
     let mut record = previous_record
@@ -454,7 +457,7 @@ async fn change_one(
             active: false,
             pending: false,
         });
-    // With no prior journal, 'restore default' explicitly removes the named override.
+    // Without a prior journal, only verified absence may be restored as a no-op.
     let target = if restore {
         previous_record.as_ref().and_then(|b| b.original.clone())
     } else {

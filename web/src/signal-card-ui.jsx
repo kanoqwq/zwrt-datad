@@ -1,3 +1,4 @@
+import { SignalValue } from "./signal-metrics.jsx";
 import React, { useMemo, useState, useSyncExternalStore } from "react";
 import {
   Accordion,
@@ -59,7 +60,7 @@ export function DetailRows({ rows }) {
               {label}
             </Table.Td>
             <Table.Td style={{ overflowWrap: "anywhere", userSelect: "text" }}>
-              {display(value)}
+              <SignalValue label={label} value={display(value)}/>
             </Table.Td>
           </Table.Tr>
         ))}
@@ -127,7 +128,7 @@ export function BeamTable({ beams = [] }) {
                     ta="right"
                     style={{ fontVariantNumeric: "tabular-nums" }}
                   >
-                    {n == null ? "—" : n.toFixed(1)}
+                    <SignalValue metric={i === 1 ? "rsrq" : "rsrp"} value={n} decimals={1}/>
                   </Table.Td>
                 ))}
               </Table.Tr>
@@ -189,7 +190,7 @@ function ServingContent({ cards, state }) {
                 {key}
               </Text>
               <Text size="sm" fw={600} my={5}>
-                {String(value).split(" · ")[0]}
+                <SignalValue metric={key.toLowerCase()} value={String(value).split(" · ")[0]}/>
               </Text>
               <Text fz={10} c="dimmed">
                 {String(value).split(" · ")[1] ?? "—"}
@@ -503,7 +504,7 @@ function NeighborsContent({ cards }) {
                     </Text>
                     <Text size="xs" c="dimmed">
                       {c.arfcn ?? "频道未关联"} ·{" "}
-                      {c.rsrp == null ? "RSRP 未上报" : `${c.rsrp} dBm`}
+                      {c.rsrp == null ? "RSRP 未上报" : <SignalValue metric="rsrp" value={c.rsrp} unit/>}
                     </Text>
                   </Group>
                 </Accordion.Control>

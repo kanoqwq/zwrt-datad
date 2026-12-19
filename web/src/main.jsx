@@ -1405,8 +1405,8 @@ function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
             {navigationContent}
           </Drawer>
           <AppShell.Header px={{ base: "md", md: 32 }} className="app-header">
-            <Group justify="space-between" h="100%">
-              <Group gap="sm">
+            <Group justify="space-between" h="100%" wrap="nowrap">
+              <Group gap="sm" wrap="nowrap" className="app-header-title-group">
                 <Burger
                   opened={mobile}
                   onClick={() => setMobile(!mobile)}
@@ -1416,18 +1416,19 @@ function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
                   aria-expanded={mobile}
                 />
                 <Breadcrumbs
+                  className="app-header-breadcrumbs"
                   separator={<ChevronRight size={12} />}
                   separatorMargin={10}
                 >
-                  <Text size="xs" c="dimmed" visibleFrom="sm">
+                  {desktop && <Text size="xs" c="dimmed">
                     工作空间
-                  </Text>
-                  <Text size="xs" fw={500}>
+                  </Text>}
+                  <Text size="xs" fw={500} className="app-header-current-title" title={item.label}>
                     {item.label}
                   </Text>
                 </Breadcrumbs>
               </Group>
-              <Group gap={10} wrap="nowrap">
+              <Group gap={10} wrap="nowrap" className="app-header-actions">
                 <ThemeStudioButton
                   prefs={themePrefs}
                   online={online}

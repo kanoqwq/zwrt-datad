@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, UNIX_EPOCH},
@@ -31,6 +31,7 @@ const MAX_NES_ROMS: usize = 128;
 const MAX_NES_FILENAME_BYTES: usize = 92;
 const DEFAULT_DIM: i64 = 28;
 const DEFAULT_BLUR: i64 = 46;
+const DEFAULT_THEME_COLOR: &str = "#38d0ff";
 
 pub fn dir() -> PathBuf {
     std::env::var("ZWRT_DATAD_DEVUI_DIR")
@@ -72,9 +73,12 @@ fn read_autostart(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn read_wallpaper_cfg(root: &Path) -> (i64, i64) {
+fn read_wallpaper_cfg(root: &Path) -> (i64, i64, bool, String, String) {
     let mut dim = DEFAULT_DIM;
     let mut blur = DEFAULT_BLUR;
+    let mut liquid_glass = true;
+    let mut theme_color = DEFAULT_THEME_COLOR.to_owned();
+    let mut surface_color = "#161e2c".to_owned();
     let path = root.join(WALLPAPER_CFG);
     if is_regular_no_symlink(&path)
         && let Ok(text) = fs::read_to_string(path)
@@ -88,10 +92,23 @@ fn read_wallpaper_cfg(root: &Path) -> (i64, i64) {
                 && let Ok(v) = rest.trim().parse::<i64>()
             {
                 blur = v.clamp(0, 100);
+            } else if let Some(rest) = line.trim().strip_prefix("liquid_glass=") {
+                if matches!(rest.trim(), "0" | "1") { liquid_glass = rest.trim() == "1"; }
+            } else if let Some(rest) = line.trim().strip_prefix("theme_color=")
+                && let Some(color) = valid_theme_color(rest.trim()) {
+                theme_color = color;
+            } else if let Some(rest) = line.trim().strip_prefix("surface_color=")
+                && let Some(color) = valid_theme_color(rest.trim()) {
+                surface_color = color;
             }
         }
     }
-    (dim, blur)
+    (dim, blur, liquid_glass, theme_color, surface_color)
+}
+
+fn valid_theme_color(raw: &str) -> Option<String> {
+    (raw.len() == 7 && raw.starts_with('#') && raw.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
+        .then(|| raw.to_ascii_lowercase())
 }
 
 #[cfg(unix)]
@@ -285,7 +302,7 @@ pub fn status() -> Value {
     };
     let running = !pids.is_empty();
     let autostart = read_autostart(&root);
-    let (dim, blur) = read_wallpaper_cfg(&root);
+    let (dim, blur, liquid_glass, theme_color, surface_color) = read_wallpaper_cfg(&root);
     let wp = current_wallpaper(&root);
     let (wp_custom, wp_format, wp_bytes, wp_updated_at) = match wp {
         Some((fmt, path)) => (
@@ -317,6 +334,9 @@ pub fn status() -> Value {
             "updated_at": wp_updated_at,
             "dim": dim,
             "blur": blur,
+            "liquid_glass": liquid_glass,
+            "theme_color": theme_color,
+            "surface_color": surface_color,
         }
     })
 }
@@ -483,6 +503,50 @@ pub fn set_autostart(enabled: bool) -> Result<Value, String> {
     Ok(status())
 }
 
+/// Authenticated, on-demand preview only: keep image bytes out of status polling.
+pub fn wallpaper_get() -> Result<Value, String> {
+    wallpaper_get_in(&dir())
+}
+
+fn wallpaper_get_in(root: &Path) -> Result<Value, String> {
+    let Some((fmt, path)) = current_wallpaper(root) else {
+        return Ok(json!({"custom": false}));
+    };
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("read wallpaper: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("wallpaper metadata: {e}"))?;
+    if !meta.is_file() || !(16..=MAX_WALLPAPER_BYTES as u64).contains(&meta.len()) {
+        return Err("wallpaper is not a regular image within the size limit".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_WALLPAPER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read wallpaper: {e}"))?;
+    let valid_header = if fmt == "png" {
+        bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+    } else {
+        bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+    };
+    if bytes.len() < 16 || bytes.len() > MAX_WALLPAPER_BYTES || !valid_header {
+        return Err("wallpaper has an invalid image header or size".into());
+    }
+    Ok(json!({
+        "custom": true,
+        "mime": if fmt == "png" { "image/png" } else { "image/jpeg" },
+        "image_base64": BASE64.encode(&bytes),
+    }))
+}
+
 pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
     let root = dir();
     if !root.is_dir() {
@@ -495,7 +559,16 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
         .get("clear")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (mut dim, mut blur) = read_wallpaper_cfg(&root);
+    let (mut dim, mut blur, mut liquid_glass, mut theme_color, mut surface_color) = read_wallpaper_cfg(&root);
+    if let Some(value) = params.get("liquid_glass") {
+        liquid_glass = value.as_bool().ok_or("liquid_glass must be boolean")?;
+    }
+    if let Some(value) = params.get("theme_color") {
+        theme_color = value.as_str().and_then(valid_theme_color).ok_or("theme_color must be #RRGGBB")?;
+    }
+    if let Some(value) = params.get("surface_color") {
+        surface_color = value.as_str().and_then(valid_theme_color).ok_or("surface_color must be #RRGGBB")?;
+    }
     if let Some(d) = params.get("dim").and_then(Value::as_i64) {
         if !(0..=85).contains(&d) {
             return Err("dim must be 0..85".into());
@@ -542,10 +615,11 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
             };
             write_atomic(&root.join(keep_name), &bytes)?;
             let _ = fs::remove_file(root.join(drop_name));
-        } else if current_wallpaper(&root).is_none() {
+        } else if current_wallpaper(&root).is_none()
+            && !["dim", "blur", "liquid_glass", "theme_color", "surface_color"].iter().any(|k| params.get(k).is_some()) {
             return Err("image_base64 or clear=true is required".into());
         }
-        let cfg = format!("dim={dim}\nblur={blur}\n");
+        let cfg = format!("dim={dim}\nblur={blur}\nliquid_glass={}\ntheme_color={theme_color}\nsurface_color={surface_color}\n", u8::from(liquid_glass));
         write_atomic(&root.join(WALLPAPER_CFG), cfg.as_bytes())?;
     }
 
@@ -877,6 +951,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wallpaper_preview_rejects_invalid_and_oversized_files() {
+        let tmp = std::env::temp_dir().join(format!("u50-devui-preview-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join(WALLPAPER_PNG);
+        fs::write(&path, b"not an image header at all").unwrap();
+        assert!(wallpaper_get_in(&tmp).is_err());
+        fs::OpenOptions::new().write(true).open(&path).unwrap()
+            .set_len(MAX_WALLPAPER_BYTES as u64 + 1).unwrap();
+        assert!(wallpaper_get_in(&tmp).is_err());
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
+            assert_eq!(wallpaper_get_in(&tmp).unwrap()["custom"], false);
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&tmp).unwrap();
+    }
+
+    #[test]
     #[cfg(unix)]
     fn executable_identity_excludes_launchers_and_other_installations() {
         let root = Path::new(DEFAULT_DIR);
@@ -905,6 +999,17 @@ mod tests {
         assert_eq!(s0["installed"], false);
         assert_eq!(s0["autostart"], false);
         assert_eq!(s0["wallpaper"]["custom"], false);
+        assert_eq!(wallpaper_get_in(&tmp).unwrap()["custom"], false);
+        assert_eq!(s0["wallpaper"]["liquid_glass"], true);
+        assert_eq!(s0["wallpaper"]["theme_color"], DEFAULT_THEME_COLOR);
+        let styled = wallpaper_set(&json!({"liquid_glass":false,"theme_color":"#9F7AEA","surface_color":"#243B53"})).unwrap();
+        assert_eq!(styled["wallpaper"]["custom"], false);
+        assert_eq!(styled["wallpaper"]["theme_color"], "#9f7aea");
+        assert_eq!(styled["wallpaper"]["surface_color"], "#243b53");
+        assert_eq!(read_wallpaper_cfg(&tmp), (DEFAULT_DIM, DEFAULT_BLUR, false, "#9f7aea".into(), "#243b53".into()));
+        for invalid in [json!({"theme_color":"red"}),json!({"theme_color":"#xyz123"}),json!({"liquid_glass":1}),json!({"surface_color":"bad"})] {
+            assert!(wallpaper_set(&invalid).is_err());
+        }
 
         let s1 = set_autostart(true).unwrap();
         assert_eq!(s1["autostart"], true);
@@ -928,10 +1033,21 @@ mod tests {
         assert_eq!(s2["wallpaper"]["format"], "png");
         assert_eq!(s2["wallpaper"]["dim"], 40);
         assert_eq!(s2["wallpaper"]["blur"], 60);
+        assert_eq!(s2["wallpaper"]["liquid_glass"], false);
+        assert_eq!(s2["wallpaper"]["theme_color"], "#9f7aea");
+        assert_eq!(s2["wallpaper"]["surface_color"], "#243b53");
+        let preview = wallpaper_get_in(&tmp).unwrap();
+        assert_eq!(preview["mime"], "image/png");
+        assert_eq!(BASE64.decode(preview["image_base64"].as_str().unwrap()).unwrap(), fake_png);
+        assert!(s2["wallpaper"].get("image_base64").is_none());
 
         // Clear restores default
         let s3 = wallpaper_set(&json!({"clear": true})).unwrap();
         assert_eq!(s3["wallpaper"]["custom"], false);
+        assert_eq!(s3["wallpaper"]["liquid_glass"], true);
+        assert_eq!(s3["wallpaper"]["theme_color"], DEFAULT_THEME_COLOR);
+        assert_eq!(s3["wallpaper"]["surface_color"], "#161e2c");
+        assert_eq!(wallpaper_get_in(&tmp).unwrap()["custom"], false);
 
         // A wrapper can survive long enough to be mistaken for UI by argv
         // substring matching, then fail a directory/font/display preflight.

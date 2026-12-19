@@ -239,6 +239,26 @@ with tempfile.TemporaryDirectory(prefix='datad-modem-features-') as tmp:
         content = db(); content[recipes[8]['path']] = '1234'; files.write_text(json.dumps(content))
         assert mutate([8],True)[0] == 409  # Never delete unknown unmanaged data.
         assert db()[recipes[8]['path']] == '1234'
+        # Exact recipe bytes do not prove datad created the file. Preserve
+        # factory/third-party content when no original journal is available.
+        journal1 = data/'modem-feature'/'backup'/'1.json'
+        journal1.unlink(missing_ok=True)
+        content = db(); content[recipes[1]['path']] = recipes[1]['hex']; files.write_text(json.dumps(content))
+        before_ops = len((root/'operations.jsonl').read_text().splitlines())
+        code, failed = mutate([1],True)
+        assert code == 409 and failed['error']['code'] == 'modem_feature_unmanaged', failed
+        assert db()[recipes[1]['path']] == recipes[1]['hex'] and not journal1.exists()
+        new_ops = [json.loads(line) for line in (root/'operations.jsonl').read_text().splitlines()[before_ops:]]
+        assert all(cmd == 'read' for cmd,_ in new_ops), new_ops
+        # Explicit apply captures even an already-equal original. Subsequent
+        # restore and repeated cycles preserve those original bytes and length.
+        assert mutate([1])[0] == 200
+        assert json.loads(journal1.read_text())['original'] == recipes[1]['hex']
+        for _ in range(2):
+            assert mutate([1],True)[0] == 200
+            assert db()[recipes[1]['path']] == recipes[1]['hex']
+            assert mutate([1])[0] == 200
+        assert mutate([1],True)[0] == 200
         # Exact length verification catches surplus bytes, and unrelated files are untouched.
         content = db(); content['/unrelated/file'] = 'deadbeef'; files.write_text(json.dumps(content))
         scenario.write_text(json.dumps({'delay':.3}))
@@ -250,6 +270,25 @@ with tempfile.TemporaryDirectory(prefix='datad-modem-features-') as tmp:
         scenario.write_text('{}')
         assert mutate([5],True)[0] == 200 and db()['/unrelated/file']=='deadbeef'
         for backup in (data/'modem-feature'/'backup').iterdir(): assert backup.stat().st_mode & 0o777 == 0o600
+        # Two complete all-on/all-restore cycles preserve the entire fake EFS
+        # file map, including an equal original, a shorter custom original,
+        # absent items, a retired item, and an unrelated file.
+        baseline = {'/unrelated/file':'deadbeef', recipes[1]['path']:recipes[1]['hex'],
+                    recipes[2]['path']:'0102030405', recipes[8]['path']:'cafe'}
+        files.write_text(json.dumps(baseline))
+        for id in recipes:
+            (data/'modem-feature'/'backup'/f'{id}.json').unlink(missing_ok=True)
+        journal8.write_text(json.dumps({'version':1,'original':'cafe','active':False,'pending':False}))
+        journal8.chmod(0o600)
+        for _ in range(2):
+            # Apply uses explicit supported IDs; all:true is deliberately a
+            # restore-only API option, not a way to enable retired recipes.
+            code, applied = mutate([1,2,3,4,5,7,10])
+            assert code == 200 and {row['id'] for row in applied['results']} == {1,2,3,4,5,7,10}, applied
+            assert db()[recipes[8]['path']] == 'cafe'
+            for id in [1,2,3,4,5,7,10]: assert db()[recipes[id]['path']] == recipes[id]['hex']
+            code, restored = request(local,'/modem-features/restore',{'all':True})
+            assert code == 200 and db() == baseline, (restored,db())
         print('modem features HTTP: auth, validation, backup, repeated apply, exact readback, rollback, interrupted recovery, EFS exclusion: PASS')
     finally:
         proc.terminate()

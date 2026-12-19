@@ -8,7 +8,7 @@ export const MODES = [
 export const modeOf = (raw) =>
   MODES.find((m) => m.read.includes(raw) || m.value === raw)?.value ?? null;
 export function number(value, min = -Infinity, max = Infinity) {
-  if (value === null || value === undefined || String(value).trim() === "")
+  if (!["number", "string"].includes(typeof value) || String(value).trim() === "")
     return null;
   const n = Number(value);
   return Number.isFinite(n) && n >= min && n <= max ? n : null;
@@ -46,7 +46,7 @@ export function serving(state) {
     pci: number(n[`${prefix}_pci`], 0, nr ? 1007 : 503),
     arfcn: number(n[`${prefix}_channel`], 0, nr ? 3279165 : 262143),
     cellId: n[`${prefix}_cell_id`],
-    tac: n.nr_tac,
+    tac: n[`${prefix}_tac`],
     rsrp: number(n[`${prefix}_rsrp`], -156, -31),
     rsrq: number(n[`${prefix}_rsrq`], -43, 20),
     sinr: number(n[`${prefix}_snr`], -30, 40),

@@ -1,3 +1,4 @@
+import { SignalValue } from "./signal-metrics.jsx";
 import React, {
   createContext,
   useContext,
@@ -142,7 +143,7 @@ export function InfoGrid({ items, cols, sensitive = [] }) {
             <PrivateValue key={String(value)} label={name} value={value} />
           ) : (
             <Text size="sm" fw={500} className="value">
-              {display(value)}
+              <SignalValue label={name} value={display(value)}/>
             </Text>
           )}
         </Box>

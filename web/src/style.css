@@ -1,3 +1,55 @@
+/* Receive measurements share one scale across overview, cells, carriers and beams. */
+:root { --radio-weak: #c03542; --radio-fair: #9b6500; --radio-good: #087f70; --radio-excellent: #278025; --radio-power: #236ab3; }
+[data-mantine-color-scheme="dark"] { --radio-weak: #ff8d96; --radio-fair: #f3c46d; --radio-good: #64d7bf; --radio-excellent: #9bdb85; --radio-power: #8bc6ff; }
+[data-tone="weak"] { --radio-tone: var(--radio-weak); }
+[data-tone="fair"] { --radio-tone: var(--radio-fair); }
+[data-tone="good"] { --radio-tone: var(--radio-good); }
+[data-tone="excellent"] { --radio-tone: var(--radio-excellent); }
+[data-tone="power"] { --radio-tone: var(--radio-power); }
+[data-tone="unknown"] { --radio-tone: var(--subtle); }
+.radio-value { color: var(--radio-tone); font-variant-numeric: tabular-nums; font-weight: 650; white-space: nowrap; }
+.serving-identity { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.serving-operator { display: flex; align-items: center; gap: 10px; }
+.serving-operator-name { font-size: 18px; font-weight: 650; letter-spacing: -.3px; }
+.serving-sim { font-size: 11px; color: var(--subtle); }
+.serving-radio-id { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 22px; color: var(--subtle); font-size: 12px; }
+.serving-radio-id strong { color: var(--ink); font-weight: 550; margin-left: 5px; font-variant-numeric: tabular-nums; }
+.serving-band { padding: 3px 10px; border-radius: 7px; color: var(--ink); background: color-mix(in srgb, var(--ink) 7%, transparent); font-weight: 650; }
+.serving-gauges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.serving-cell-panel { container-type: inline-size; }
+@container(max-width:700px) { .serving-gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.radio-gauge { padding: 15px 16px 10px; min-width: 0; border: 1px solid color-mix(in srgb, var(--radio-tone) 24%, var(--stroke)); border-radius: 12px; background: linear-gradient(145deg, color-mix(in srgb, var(--radio-tone) 6%, transparent), transparent 85%); }
+.radio-gauge-heading { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-size: 12px; }
+.radio-gauge-heading strong { font-weight: 650; letter-spacing: .5px; }
+.radio-grade { color: var(--radio-tone); border-radius: 5px; padding: 2px 6px; background: color-mix(in srgb, var(--radio-tone) 10%, transparent); font-size: 10px; cursor: help; white-space: nowrap; }
+.radio-grade:focus-visible { outline: 2px solid var(--radio-tone); outline-offset: 3px; }
+.radio-gauge-value { display: flex; gap: 5px; align-items: baseline; margin-top: 9px; line-height: 1.15; }
+.radio-gauge-value .radio-value { font-size: 30px; letter-spacing: -.8px; }
+.radio-unit { color: var(--subtle); font-size: 11px; }
+.radio-gauge-caption { color: var(--subtle); font-size: 11px; margin: 5px 0 17px; }
+.radio-meter-track { position: relative; height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--ink) 10%, transparent); overflow: hidden;
+  /* Cut real transparent gaps into both fill and track; painting paper-colored
+     separators creates dark stripes over translucent wallpaper panels. */
+  --radio-segments: linear-gradient(to right, #000 calc(25% - 1px), transparent calc(25% - 1px) calc(25% + 1px), #000 calc(25% + 1px) calc(50% - 1px), transparent calc(50% - 1px) calc(50% + 1px), #000 calc(50% + 1px) calc(75% - 1px), transparent calc(75% - 1px) calc(75% + 1px), #000 calc(75% + 1px));
+  -webkit-mask-image: var(--radio-segments); mask-image: var(--radio-segments);
+}
+.radio-meter-fill { height: 100%; border-radius: inherit; background: var(--radio-tone); transition: width .3s ease; }
+.radio-meter-ends { display: flex; justify-content: space-between; color: var(--subtle); font-size: 9px; margin-top: 5px; }
+.radio-meter-compact { margin-top: 11px; }
+.radio-meter-compact .radio-meter-track { height: 4px; }
+.serving-meta { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 11px; color: var(--subtle); }
+.serving-meta strong { color: var(--ink); margin-left: 7px; font-weight: 500; overflow-wrap: anywhere; }
+.serving-scale-note { margin-left: auto; font-size: 10px; }
+@media (max-width: 760px) {
+  .serving-gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .serving-identity { gap: 10px; }
+  .serving-radio-id { gap: 8px 14px; font-size: 11px; }
+  .radio-gauge { padding: 12px 12px 9px; }
+  .radio-gauge-value .radio-value { font-size: 27px; }
+  .serving-scale-note { margin-left: 0; width: 100%; }
+  .serving-actions button { padding-inline: 10px; font-size: 11px; }
+}
+@media (prefers-reduced-motion: reduce) { .radio-meter-fill { transition: none; } }
 /* Mantine owns controls, dialogs, menus and focus. These tokens compose the workspace. */
 :root {
   --workspace-bg: #f6f8fb;
@@ -131,6 +183,13 @@ textarea {
   background: var(--paper);
   border-bottom: 1px solid var(--stroke);
 }
+.app-header-title-group { flex: 1; min-width: 0; }
+.app-header-title-group > .mantine-Burger-root { flex-shrink: 0; }
+.app-header-breadcrumbs { flex: 1; min-width: 0; overflow: hidden; }
+.app-header-breadcrumbs > * { flex-shrink: 0; }
+.app-header-breadcrumbs > :last-child { min-width: 0; flex-shrink: 1; }
+.app-header-current-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-header-actions { flex-shrink: 0; }
 .header-divider {
   height: 18px;
   width: 1px;
@@ -1002,6 +1061,7 @@ button.overview-summary-tile:focus-visible {
   background: var(--mantine-color-blue-light);
 }
 .signal-link-direction{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.25}
+@container(max-width:360px){.signal-metric-card[data-card-kind="link"]{padding-inline:4px}}
 .signal-card-layout{container-type:inline-size;min-width:0}
 .signal-card-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 .signal-metric-card{height:70px;min-height:70px;max-height:70px;min-width:0;justify-content:center}

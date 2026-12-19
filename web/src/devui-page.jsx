@@ -5,7 +5,9 @@ import {
   Badge,
   Box,
   Button,
+  ColorInput,
   Group,
+  Loader,
   Slider,
   Stack,
   Switch,
@@ -399,20 +401,61 @@ export function DevuiPage() {
     [hasDevui],
   );
   const [previewUrl, setPreviewUrl] = useState("");
+  const [savedPreview, setSavedPreview] = useState("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  const [previewRevision, setPreviewRevision] = useState(0);
   const [dim, setDim] = useState(28);
   const [blur, setBlur] = useState(46);
+  const [liquidGlass, setLiquidGlass] = useState(true);
+  const [themeColor, setThemeColor] = useState("#38d0ff");
+  const [surfaceColor, setSurfaceColor] = useState("#161e2c");
   const [touchedStyle, setTouchedStyle] = useState(false);
 
   const st = resource.data;
   const installed = !!st?.installed;
   const running = !!st?.running;
   const wp = st?.wallpaper ?? {};
+  const themeSupported = typeof wp.liquid_glass === "boolean" && typeof wp.theme_color === "string";
+  const surfaceSupported = typeof wp.surface_color === "string";
+  const validSurfaceColor = /^#[0-9a-f]{6}$/i.test(surfaceColor);
+  const validThemeColor = /^#[0-9a-f]{6}$/i.test(themeColor);
+  const canReadWallpaper = (connection?.capabilities?.controls ?? []).includes("devui.wallpaper.get");
+  const imagePreview = previewUrl || savedPreview;
+
+  useEffect(() => {
+    let active = true;
+    setSavedPreview("");
+    setPreviewError("");
+    setPreviewLoading(false);
+    if (!installed || !wp.custom) return;
+    if (!canReadWallpaper) {
+      setPreviewError("更新 datad 后可预览已保存壁纸");
+      return;
+    }
+    setPreviewLoading(true);
+    api.control("devui.wallpaper.get", {}).then(result => {
+      if (!active) return;
+      if (!result.custom) return;
+      if (!["image/png", "image/jpeg"].includes(result.mime) || typeof result.image_base64 !== "string" || !result.image_base64 || result.image_base64.length > 2800000)
+        throw new Error("设备返回的壁纸预览无效");
+      setSavedPreview(`data:${result.mime};base64,${result.image_base64}`);
+    }).catch(error => {
+      if (active && error.name !== "AbortError") setPreviewError(error.message || "无法读取壁纸预览");
+    }).finally(() => {
+      if (active) setPreviewLoading(false);
+    });
+    return () => { active = false; };
+  }, [api, installed, wp.custom, wp.updated_at, wp.bytes, canReadWallpaper, previewRevision]);
 
   useEffect(() => {
     if (!st || touchedStyle) return;
     if (typeof wp.dim === "number") setDim(wp.dim);
     if (typeof wp.blur === "number") setBlur(wp.blur);
-  }, [st, touchedStyle, wp.dim, wp.blur]);
+    if (typeof wp.liquid_glass === "boolean") setLiquidGlass(wp.liquid_glass);
+    if (typeof wp.theme_color === "string") setThemeColor(wp.theme_color);
+    if (typeof wp.surface_color === "string") setSurfaceColor(wp.surface_color);
+  }, [st, touchedStyle, wp.dim, wp.blur, wp.liquid_glass, wp.theme_color, wp.surface_color]);
 
   if (!hasDevui) {
     return (
@@ -425,7 +468,7 @@ export function DevuiPage() {
   }
 
   async function runAction(action, params, message) {
-    await op.run(
+    return await op.run(
       async () => {
         const next = await api.control(action, params);
         resource.setData(next);
@@ -454,19 +497,32 @@ export function DevuiPage() {
 
   async function applyWallpaper() {
     const payload = { dim, blur };
+    if (themeSupported) {
+      if (!validThemeColor) return;
+      payload.liquid_glass = liquidGlass;
+      payload.theme_color = themeColor.toLowerCase();
+    }
+    if (surfaceSupported) {
+      if (!validSurfaceColor) return;
+      payload.surface_color = surfaceColor.toLowerCase();
+    }
     if (previewUrl) payload.image_base64 = previewUrl;
-    await runAction(
+    const result = await runAction(
       "devui.wallpaper.set",
       payload,
-      previewUrl ? "壁纸已上传并热加载到屏幕" : "壁纸压暗与模糊参数已更新",
+      previewUrl ? "壁纸已上传并热加载到屏幕" : "屏幕显示效果已更新",
     );
+    if (!result) return;
+    if (previewUrl) setPreviewRevision(v => v + 1);
     setPreviewUrl("");
     setTouchedStyle(false);
   }
 
   async function clearWallpaper() {
-    await runAction("devui.wallpaper.set", { clear: true }, "已恢复默认渐变壁纸");
+    const result = await runAction("devui.wallpaper.set", { clear: true }, "已恢复默认渐变壁纸");
+    if (!result) return;
     setPreviewUrl("");
+    setSavedPreview("");
     setTouchedStyle(false);
   }
 
@@ -585,19 +641,19 @@ export function DevuiPage() {
             />
             <Group align="flex-start" wrap="wrap">
               <Box
+                data-testid="devui-wallpaper-preview"
                 style={{
                   width: 120,
                   height: 160,
                   borderRadius: 12,
                   overflow: "hidden",
                   border: "1px solid var(--mantine-color-default-border)",
-                  background: previewUrl
-                    ? `url(${previewUrl}) center/cover no-repeat`
-                    : "radial-gradient(circle at 50% 38%, #19344c 0%, #0c1626 52%, #070c15 80%)",
+                  background: wp.custom || imagePreview ? "var(--control-bg)" : "radial-gradient(circle at 50% 38%, #19344c 0%, #0c1626 52%, #070c15 80%)",
                   position: "relative",
                   flexShrink: 0,
                 }}
               >
+                {imagePreview && <img src={imagePreview} alt="DevUI 壁纸预览" style={{width:"100%",height:"100%",objectFit:"cover",display:"block"}} onError={() => setPreviewError("壁纸预览解码失败")}/>}
                 <Box
                   style={{
                     position: "absolute",
@@ -614,18 +670,23 @@ export function DevuiPage() {
                       width: "86%",
                       padding: "8px 6px",
                       borderRadius: 10,
-                      background: "rgba(22,30,44,0.45)",
-                      backdropFilter: `blur(${Math.round((blur / 100) * 10)}px)`,
+                      background: validSurfaceColor ? `${surfaceColor}80` : "rgba(22,30,44,0.5)",
+                      backdropFilter: liquidGlass ? `blur(${Math.round((blur / 100) * 10)}px)` : "none",
                       textAlign: "center",
                     }}
                   >
                     <Text size="xs" fw={700} c="white">
-                      {previewUrl ? "240×320 预览" : wp.custom ? "当前自定义" : "默认壁纸"}
+                      {!previewUrl && previewLoading ? <Loader size="xs" color="white" aria-label="正在读取壁纸预览"/> : previewUrl ? "240×320 预览" : imagePreview ? "当前自定义" : wp.custom ? "预览暂不可用" : "默认壁纸"}
                     </Text>
                   </Box>
                 </Box>
               </Box>
               <Stack style={{ flex: 1, minWidth: 210 }} gap="sm">
+                <Switch aria-label="液态玻璃效果" label="液态玻璃效果" description="关闭后保留透明卡片，取消折射与模糊" checked={liquidGlass} disabled={!installed || op.busy || !themeSupported} onChange={event => {setLiquidGlass(event.currentTarget.checked);setTouchedStyle(true);}}/>
+                <ColorInput aria-label="全局主题色" label="全局主题色" description="所有卡片、弹窗与提示的底色" format="hex" value={surfaceColor} onChange={value => {setSurfaceColor(value);setTouchedStyle(true);}} disabled={!installed || op.busy || !surfaceSupported} error={validSurfaceColor ? undefined : "请输入 #RRGGBB 颜色"} swatches={["#161e2c","#243b53","#1f3430","#37283f","#403129","#222222"]}/>
+                <ColorInput aria-label="强调色" label="强调色" description="按钮、选中项与图标" format="hex" value={themeColor} onChange={value => {setThemeColor(value);setTouchedStyle(true);}} disabled={!installed || op.busy || !themeSupported} error={validThemeColor ? undefined : "请输入 #RRGGBB 颜色"} swatches={["#38d0ff","#60a5fa","#a78bfa","#f472b6","#fb923c","#fbbf24","#2dd4bf","#a3e635"]}/>
+                {installed && !themeSupported && <Text size="xs" c="dimmed">更新 datad 后可设置屏幕玻璃效果和主题色</Text>}
+                {!previewUrl && previewError && <Group gap="xs"><Text size="xs" c="dimmed">{previewError}</Text>{canReadWallpaper && <Button size="compact-xs" variant="subtle" onClick={() => setPreviewRevision(v => v + 1)}>重试预览</Button>}</Group>}
                 <Box>
                   <Group justify="space-between" mb={4}>
                     <Text size="xs" fw={600}>
@@ -636,6 +697,8 @@ export function DevuiPage() {
                     </Text>
                   </Group>
                   <Slider
+                    aria-label="壁纸压暗"
+                    thumbLabel="壁纸压暗"
                     min={0}
                     max={85}
                     value={dim}
@@ -656,10 +719,12 @@ export function DevuiPage() {
                     </Text>
                   </Group>
                   <Slider
+                    aria-label="液态玻璃模糊度"
+                    thumbLabel="液态玻璃模糊度"
                     min={0}
                     max={100}
                     value={blur}
-                    disabled={!installed || op.busy}
+                    disabled={!installed || op.busy || !liquidGlass}
                     onChange={(v) => {
                       setBlur(v);
                       setTouchedStyle(true);
@@ -676,7 +741,7 @@ export function DevuiPage() {
                     选择图片
                   </Button>
                   <Button
-                    disabled={!installed || (!previewUrl && !wp.custom) || op.busy}
+                    disabled={!installed || (!previewUrl && !wp.custom && !touchedStyle) || op.busy || (themeSupported && !validThemeColor) || (surfaceSupported && !validSurfaceColor)}
                     loading={op.busy}
                     onClick={applyWallpaper}
                   >
@@ -686,7 +751,7 @@ export function DevuiPage() {
                     variant="light"
                     color="red"
                     leftSection={<Trash2 size={15} />}
-                    disabled={!installed || (!wp.custom && !previewUrl) || op.busy}
+                    disabled={!installed || op.busy}
                     loading={op.busy}
                     onClick={clearWallpaper}
                   >

@@ -1,3 +1,5 @@
+import { SignalBar, SignalValue } from "./signal-metrics.jsx";
+import { batteryPower, batteryTone } from "../battery-metrics.js";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -14,6 +16,7 @@ import {
   Stack,
   Text,
   ThemeIcon,
+  Tooltip,
 } from "@mantine/core";
 import {
   ArrowDown,
@@ -33,6 +36,8 @@ import { InfoGrid, Panel, useServices } from "./ui.jsx";
 import { CarrierPanel } from "./carrier-panel.jsx";
 import { localizedOperator } from "../datad-models.js";
 const physical = (value, lo, hi) =>
+  ["number", "string"].includes(typeof value) &&
+  String(value).trim() !== "" &&
   value !== null &&
   value !== undefined &&
   value !== "" &&
@@ -78,6 +83,8 @@ function Metric({
   color = "blue",
   primary = false,
   footer,
+  signalMetric,
+  batteryLevel,
 }) {
   return (
     <Box className={"metric-card " + (primary ? "metric-primary" : "")}>
@@ -97,7 +104,7 @@ function Metric({
       </Group>
       <Group align="baseline" gap={6} mt={8}>
         <Text fz={32} fw={650} className="metric">
-          {display(value)}
+          {signalMetric ? <SignalValue metric={signalMetric} value={value}/> : display(value)}
         </Text>
         <Text size="xs" className="metric-unit">
           {value === undefined ? "" : unit}
@@ -109,6 +116,8 @@ function Metric({
         </Text>
         {footer}
       </Group>
+      {signalMetric && <SignalBar metric={signalMetric} value={value} compact/>}
+      {batteryLevel !== undefined && <Progress className="battery-meter" value={batteryLevel} color={batteryTone(batteryLevel)} size={4} mt={11} aria-label="设备剩余电量" aria-valuetext={`${batteryLevel}%`}/>}
     </Box>
   );
 }
@@ -815,6 +824,8 @@ export function OverviewPage() {
     traffic = state.traffic ?? {},
     system = state.system ?? {},
     runtime = state.runtime ?? {};
+  const batteryWatts = batteryPower(battery);
+  const batteryPercent = physical(battery.percent, 0, 100);
   const rsrp = physical(net[`${prefix}_rsrp`], -156, -31),
     sinr = physical(net[`${prefix}_snr`], -30, 40),
     rsrq = physical(net[`${prefix}_rsrq`], -43, 20),
@@ -921,6 +932,7 @@ export function OverviewPage() {
             }
           />
           <Metric
+            signalMetric="rsrp"
             label="参考信号功率"
             value={rsrp}
             unit="dBm"
@@ -928,26 +940,28 @@ export function OverviewPage() {
             icon={Signal}
           />
           <Metric
+            signalMetric="sinr"
             label="信噪比"
             value={sinr}
             unit="dB"
-            subtitle={rsrq === undefined ? "当前服务小区" : `RSRQ ${rsrq} dB`}
+            subtitle={rsrq === undefined ? "当前服务小区" : <>RSRQ <SignalValue metric="rsrq" value={rsrq} unit/></>}
             icon={Radio}
             color="teal"
           />
           <Metric
             label="设备电量"
-            value={physical(battery.percent, 0, 100)}
+            value={batteryPercent}
+            batteryLevel={batteryPercent}
             unit="%"
             subtitle={
-              { 1: "正在充电", 2: "正在放电", 3: "未充电", 4: "已充满" }[
+              <>{({ 1: "正在充电", 2: "正在放电", 3: "未充电", 4: "已充满" }[
                 battery.charging
               ] ||
               batteryLabel(battery.status) ||
-              "电源状态未知"
+              "电源状态未知")}{batteryWatts !== null && <Tooltip label="电池净功率（电池电压 × 电流），非 USB 输入功率" withArrow><span className="battery-watts" tabIndex={0}> · {Math.abs(batteryWatts).toFixed(1)} W</span></Tooltip>}</>
             }
             icon={Battery}
-            color="orange"
+            color={batteryPercent === undefined ? "gray" : batteryTone(batteryPercent)}
           />
         </SimpleGrid>
       </Card>

@@ -11,6 +11,7 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import struct
 import threading
 import time
@@ -552,11 +553,11 @@ try:
         expect(inactive_button).to_be_disabled()
         for scheme, inactive, normal in [('light','rgb(240, 243, 248)','rgb(248, 250, 255)'),('dark','rgb(36, 49, 67)','rgb(32, 41, 54)')]:
             if page.locator('html').get_attribute('data-mantine-color-scheme')!=scheme:
-                page.get_by_role('button',name='切换明暗主题',exact=True).click()
+                page.get_by_role('button',name=re.compile(r'^当前：(?:夜间|白天)模式（点击切换(?:白天|夜间)）$')).click()
             expect(inactive_button).to_have_css('background-color',inactive)
             expect(page.get_by_role('combobox',name='信令页网络模式',exact=True)).to_have_css('background-color',normal)
             page.screenshot(path=str(ROOT / f'build/reports/web-toast-{scheme}.png'),full_page=True)
-        page.get_by_role('button',name='切换明暗主题',exact=True).click()
+        page.get_by_role('button',name=re.compile(r'^当前：(?:夜间|白天)模式（点击切换(?:白天|夜间)）$')).click()
         page.get_by_text('DL 50.00%', exact=True).first.wait_for()
         page.get_by_role('button', name='停止', exact=True).click()
         page.wait_for_timeout(300)
