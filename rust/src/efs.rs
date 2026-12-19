@@ -187,12 +187,13 @@ fn validate_mutation_path(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Debug)]
 pub struct Error {
     pub status: StatusCode,
     pub body: Value,
 }
 impl Error {
-    fn new(status: StatusCode, code: &str, message: &str) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &str, message: &str) -> Self {
         Self {
             status,
             body: json!({"ok":false,"error":{"code":code,"message":message}}),
@@ -240,6 +241,13 @@ pub struct Efs {
     directory: PathBuf,
     slots: Arc<Semaphore>,
 }
+pub(crate) struct ExclusiveEfs(Efs);
+impl ExclusiveEfs {
+    pub async fn execute(&self, operation: Operation) -> Result<Output, Error> {
+        operation.validate()?;
+        self.0.run(operation).await
+    }
+}
 impl Efs {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -259,6 +267,14 @@ impl Efs {
     }
     pub async fn execute(&self, operation: Operation) -> Result<Output, Error> {
         operation.validate()?;
+        self.exclusive(move |efs| async move { efs.execute(operation).await }).await
+    }
+    pub(crate) async fn exclusive<T, F, Fut>(&self, work: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(ExclusiveEfs) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, Error>> + Send + 'static,
+    {
         let permit = self.slots.clone().try_acquire_owned().map_err(|_| {
             Error::new(
                 StatusCode::CONFLICT,
@@ -271,7 +287,7 @@ impl Efs {
         // disconnects. A second mutation cannot overlap an abandoned first one.
         tokio::spawn(async move {
             let _permit = permit;
-            this.run(operation).await
+            work(ExclusiveEfs(this)).await
         })
         .await
         .map_err(|_| Error::worker())?

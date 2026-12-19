@@ -157,6 +157,7 @@ const loadRepeater = () => import("./repeater-page.jsx");
 const loadTtl = () => import("./ttl-page.jsx");
 const loadCpu = () => import("./cpu-page.jsx");
 const loadNfc = () => import("./nfc-page.jsx");
+const loadModemFeatures = () => import("./modem-features-page.jsx");
 const loadTools = () => import("./device-tools.jsx");
 const pagePrefetchers = {
   overview: loadOverview,
@@ -168,6 +169,7 @@ const pagePrefetchers = {
   wifi: loadWifi,
   repeater: loadRepeater,
   nfc: loadNfc,
+  "modem-features": loadModemFeatures,
   clients: loadClients,
   signal: loadSignal,
   efs: loadEfs,
@@ -241,6 +243,7 @@ const RepeaterPage = lazyExport(loadRepeater, "RepeaterPage");
 const TtlPage = lazyExport(loadTtl, "TtlPage");
 const CpuPage = lazyExport(loadCpu, "CpuPage");
 const NfcPage = lazyExport(loadNfc, "NfcPage");
+const ModemFeaturesPage = lazyExport(loadModemFeatures, "ModemFeaturesPage");
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem", "Password"].map((name) => [
     name.toLowerCase(),
@@ -321,6 +324,7 @@ const pages = [
     ["oem", "官方后台避让", Shield],
     ["password", "修改后台密码", KeyRound],
     ["devui", "屏幕 UI (DevUI)", Monitor],
+    ["modem-features", "基带特性 · U50 Pro", Radio],
     ["battery", "电池监控与曲线", BatteryCharging],
     ["powerbank", "USB-A 供电管理", Usb],
   ].map(([id, label, icon]) => ({
@@ -346,6 +350,7 @@ function PageContent({ page }) {
     forward: ForwardPage,
     nms: NmsPage,
     devui: DevuiPage,
+    "modem-features": ModemFeaturesPage,
     battery: BatteryPage,
     powerbank: PowerbankPage,
     adblock: AdblockPage,
@@ -1275,6 +1280,7 @@ function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
     .filter(
       (id) =>
         (id !== "devui" || hasDevui) &&
+        (id !== "modem-features" || hasDevui) &&
         (id !== "powerbank" || hasPowerbank) &&
         (id !== "nfc" || hasNfc),
     )

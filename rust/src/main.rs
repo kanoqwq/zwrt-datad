@@ -13,6 +13,7 @@ mod control;
 mod cooling;
 mod cpu_tune;
 mod efs;
+mod modem_features;
 mod extra_wifi;
 mod hosts;
 mod identity;

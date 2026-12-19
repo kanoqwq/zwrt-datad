@@ -30,6 +30,7 @@ export const PINNABLE_PAGE_IDS = new Set([
   "oem",
   "password",
   "devui",
+  "modem-features",
   "signal",
 ]);
 

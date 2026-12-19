@@ -125,6 +125,7 @@ export const SETTINGS_GROUPS = [
       ["oem", "官方后台避让", Shield],
       ["password", "修改后台密码", KeyRound],
       ["devui", "屏幕 UI (DevUI)", Monitor],
+      ["modem-features", "基带特性 · U50 Pro", Radio],
       ["signal", "信令分析", Activity],
     ],
   ],
@@ -257,6 +258,7 @@ export function SettingsPage() {
     .filter(
       (id) =>
         (id !== "devui" || hasDevui) &&
+        (id !== "modem-features" || hasDevui) &&
         (id !== "powerbank" || hasPowerbank) &&
         (id !== "nfc" || hasNfc),
     )
@@ -572,6 +574,7 @@ export function SettingsPage() {
                 .filter(
                   ([id]) =>
                     (id !== "devui" || hasDevui) &&
+                    (id !== "modem-features" || hasDevui) &&
                     (id !== "powerbank" || hasPowerbank) &&
                     (id !== "nfc" || hasNfc),
                 )

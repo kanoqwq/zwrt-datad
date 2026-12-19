@@ -1665,7 +1665,12 @@ async fn authenticate(State(app): State<App>, request: Request, next: Next) -> R
     if static_valid || session_valid {
         next.run(request).await
     } else {
-        (StatusCode::UNAUTHORIZED, Json(json!({"ok":false,"error":{"code":"unauthorized","message":"authentication required"}}))).into_response()
+        let response = (StatusCode::UNAUTHORIZED, Json(json!({"ok":false,"error":{"code":"unauthorized","message":"authentication required"}}))).into_response();
+        if path == "/modem-features" || path.starts_with("/modem-features/") || path.starts_with("/efs/") {
+            efs_private(response)
+        } else {
+            response
+        }
     }
 }
 
@@ -2126,6 +2131,10 @@ async fn signal_token_valid(app: &App, token: &str) -> bool {
 // selected local APIs, while EFS may expose or modify modem configuration.
 fn efs_router(app: App) -> Router<App> {
     Router::new()
+        .route("/modem-features", get(modem_features_catalog))
+        .route("/modem-features/state", get(modem_features_state))
+        .route("/modem-features/apply", post(modem_features_apply).layer(RequestBodyLimitLayer::new(2048)))
+        .route("/modem-features/restore", post(modem_features_restore).layer(RequestBodyLimitLayer::new(2048)))
         .route("/efs/status", get(efs_status))
         .route("/efs/nvread", get(efs_nvread))
         .route("/efs/list", get(efs_list))
@@ -2234,6 +2243,41 @@ async fn efs_execute(app: &App, operation: crate::efs::Operation) -> Response {
 }
 async fn efs_status(State(app): State<App>) -> Response {
     efs_private(Json(app.inner.efs.status()).into_response())
+}
+fn modem_features_available() -> bool {
+    crate::u50_ctl::get().is_some_and(|ctl| ctl.is_u50pro())
+}
+fn modem_features_unsupported() -> Response {
+    efs_private(Json(json!({"ok":true,"available":false,"reason":"unsupported_model"})).into_response())
+}
+async fn modem_features_catalog(State(app): State<App>) -> Response {
+    if !modem_features_available() { return modem_features_unsupported(); }
+    efs_private(Json(json!({"ok":true,"available":true,"worker":app.inner.efs.status(),"items":crate::modem_features::catalog(),"runtime_effect_verified":false})).into_response())
+}
+async fn modem_features_state(State(app): State<App>) -> Response {
+    if !modem_features_available() { return modem_features_unsupported(); }
+    modem_features_response(crate::modem_features::state(&app.inner.efs, app.inner._data_dir.clone()).await)
+}
+fn modem_features_response(result: Result<Value, crate::efs::Error>) -> Response {
+    match result {
+        Ok(v) => efs_private(Json(v).into_response()),
+        Err(e) => efs_private((e.status, Json(e.body)).into_response()),
+    }
+}
+async fn modem_features_change(app: App, payload: Result<Json<crate::modem_features::Request>, JsonRejection>, restore: bool) -> Response {
+    if !modem_features_available() { return modem_features_unsupported(); }
+    let request = match efs_json(payload) { Ok(v) => v, Err(r) => return efs_invalid(r) };
+    let ids = match request.validate(restore) { Ok(ids) => ids, Err(e) => return modem_features_response(Err(e)) };
+    let result = crate::modem_features::change(&app.inner.efs, app.inner._data_dir.clone(), ids, restore).await;
+    let action = if restore { "restore" } else { "apply" };
+    app.record("modem-features", action, if result.is_ok() {"success"} else {"failed"}, "", "").await;
+    modem_features_response(result)
+}
+async fn modem_features_apply(State(app): State<App>, payload: Result<Json<crate::modem_features::Request>, JsonRejection>) -> Response {
+    modem_features_change(app, payload, false).await
+}
+async fn modem_features_restore(State(app): State<App>, payload: Result<Json<crate::modem_features::Request>, JsonRejection>) -> Response {
+    modem_features_change(app, payload, true).await
 }
 async fn efs_nvread(
     State(app): State<App>,
