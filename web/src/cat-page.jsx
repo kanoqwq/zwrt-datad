@@ -1057,8 +1057,8 @@ export function CatPage() {
           title="运行状态"
           icon={Cat}
           right={
-            <Group gap="xs">
-              <Badge color={stMeta.color} variant="light">
+            <Group gap="xs" wrap="nowrap">
+              <Badge size="sm" color={stMeta.color} variant="light">
                 {stMeta.label}
               </Badge>
               <RefreshButton
@@ -1165,7 +1165,7 @@ export function CatPage() {
             />
 
             <Group justify="space-between" align="center" wrap="wrap" gap="xs">
-              <Text size="sm" fw={500}>
+              <Text size="xs" fw={600} c="dimmed">
                 分流模式
               </Text>
               <SegmentedControl
@@ -1174,6 +1174,7 @@ export function CatPage() {
                 disabled={op.busy}
                 onChange={(v) => void handleRuleModeChange(v)}
                 data={RULE_MODE_OPTIONS}
+                style={{ flex: "1 1 220px", maxWidth: 320 }}
               />
             </Group>
           </Stack>
@@ -1215,15 +1216,15 @@ export function CatPage() {
                       }}
                     >
                       <Group justify="space-between" mb="xs" wrap="wrap" gap="xs">
-                        <Group gap="xs">
-                          <Text fw={600} size="sm">
+                        <Group gap={6} wrap="wrap" style={{ minWidth: 0, flex: 1 }}>
+                          <Text fw={600} size="sm" truncate>
                             {grp.name}
                           </Text>
                           <Badge size="xs" variant="light" color="blue">
                             {grp.type}
                           </Badge>
                           {grp.now && (
-                            <Badge size="xs" variant="filled" color="teal">
+                            <Badge size="xs" variant="filled" color="teal" maw={180}>
                               当前：{grp.now}
                             </Badge>
                           )}
@@ -1233,13 +1234,14 @@ export function CatPage() {
                           variant="light"
                           loading={testingGroup === grp.name}
                           disabled={Boolean(testingGroup)}
+                          style={{ flexShrink: 0 }}
                           onClick={() => void handleTestGroupDelays(grp.name, grp.all)}
                         >
                           批量测速
                         </Button>
                       </Group>
-                      <ScrollArea.Autosize mah={168} offsetScrollbars type="auto">
-                        <SimpleGrid cols={{ base: 2, sm: 3, md: 4 }} spacing="xs">
+                      <ScrollArea.Autosize mah={180} offsetScrollbars type="auto">
+                        <SimpleGrid cols={{ base: 1, xs: 2, sm: 3, md: 4 }} spacing="xs">
                           {grp.all.map((node) => {
                             const active = grp.now === node;
                             const lastHistory =
@@ -1311,19 +1313,24 @@ export function CatPage() {
           title="分流策略"
           icon={GitBranch}
           right={
-            <Group gap="xs">
-              <Badge variant="light" color="teal">
+            <Group gap="xs" wrap="nowrap">
+              <Badge
+                size="sm"
+                variant="light"
+                color={savedClients.length > 0 ? "teal" : "gray"}
+              >
                 {onlySelected
                   ? `${savedClients.length} 台走养猫`
                   : `${savedClients.length} 台直连`}
               </Badge>
               <Button
                 size="compact-xs"
-                variant="light"
+                variant="default"
                 leftSection={<RefreshCw size={12} />}
                 loading={clientsRefreshing}
                 disabled={op.busy}
                 onClick={() => void handleRefreshClients()}
+                style={{ flexShrink: 0 }}
               >
                 刷新
               </Button>
@@ -1333,6 +1340,7 @@ export function CatPage() {
           <Stack gap="md">
             <SegmentedControl
               fullWidth
+              size="xs"
               value={routeMode}
               disabled={op.busy}
               onChange={(v) =>
@@ -1357,50 +1365,55 @@ export function CatPage() {
               </Text>
             </Stack>
 
-            <ScrollArea>
-              <Table striped highlightOnHover verticalSpacing="xs">
-                <Table.Thead>
-                  <Table.Tr>
-                    <Table.Th>设备</Table.Th>
-                    <Table.Th>连接</Table.Th>
-                    <Table.Th>当前出口</Table.Th>
-                    <Table.Th style={{ textAlign: "right" }}>切换</Table.Th>
-                  </Table.Tr>
-                </Table.Thead>
-                <Table.Tbody>
-                  {mergedClients.length === 0 ? (
+            {mergedClients.length === 0 ? (
+              <Text size="xs" c="dimmed" ta="center" py="sm">
+                暂未检测到局域网客户端，也可在下方按 MAC 手动添加。
+              </Text>
+            ) : (
+              <Table.ScrollContainer minWidth={540}>
+                <Table striped highlightOnHover verticalSpacing="xs" fz="xs">
+                  <Table.Thead>
                     <Table.Tr>
-                      <Table.Td colSpan={4}>
-                        <Text size="xs" c="dimmed" ta="center" py="sm">
-                          暂未检测到局域网客户端，也可在下方按 MAC 手动添加。
-                        </Text>
-                      </Table.Td>
+                      <Table.Th>设备名称 / MAC</Table.Th>
+                      <Table.Th>IP / 状态</Table.Th>
+                      <Table.Th>当前出口</Table.Th>
+                      <Table.Th ta="right">分流操作</Table.Th>
                     </Table.Tr>
-                  ) : (
-                    mergedClients.map((c) => {
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {mergedClients.map((c) => {
                       const inList = savedMacSet.has(c.mac);
                       const goesCat = onlySelected ? inList : !inList;
+                      const isWired = c.conn === "USB 有线" || c.conn === "有线 LAN";
                       return (
                         <Table.Tr key={c.mac}>
                           <Table.Td>
-                            <Stack gap={2}>
-                              <Text size="sm" fw={500}>
+                            <Group gap={6} wrap="nowrap">
+                              <Text size="xs" fw={600}>
                                 {c.name}
                               </Text>
-                              <Text size="xs" c="dimmed" ff="monospace">
-                                {c.mac}
-                                {c.ip ? ` · ${c.ip}` : ""}
-                              </Text>
-                            </Stack>
+                              {c.online ? (
+                                <Badge
+                                  size="xs"
+                                  variant="light"
+                                  color={isWired ? "indigo" : "teal"}
+                                >
+                                  {c.conn}
+                                </Badge>
+                              ) : (
+                                <Badge size="xs" variant="light" color="gray">
+                                  离线
+                                </Badge>
+                              )}
+                            </Group>
+                            <Text fz={10} c="dimmed" ff="monospace">
+                              {c.mac}
+                            </Text>
                           </Table.Td>
                           <Table.Td>
-                            <Badge
-                              size="xs"
-                              variant="light"
-                              color={c.online ? "blue" : "gray"}
-                            >
-                              {c.conn}
-                            </Badge>
+                            <Text size="xs" ff="monospace">
+                              {c.ip || "—"}
+                            </Text>
                           </Table.Td>
                           <Table.Td>
                             <Badge
@@ -1411,11 +1424,17 @@ export function CatPage() {
                               {goesCat ? "走养猫" : "直连"}
                             </Badge>
                           </Table.Td>
-                          <Table.Td style={{ textAlign: "right" }}>
+                          <Table.Td ta="right">
                             <Button
                               size="compact-xs"
-                              variant={goesCat ? "light" : "filled"}
-                              color={goesCat ? "teal" : "violet"}
+                              variant={inList ? "light" : "default"}
+                              color={
+                                inList
+                                  ? onlySelected
+                                    ? "violet"
+                                    : "teal"
+                                  : undefined
+                              }
                               disabled={op.busy}
                               onClick={() => void toggleClientSplit(c.mac, c.name)}
                             >
@@ -1424,11 +1443,11 @@ export function CatPage() {
                           </Table.Td>
                         </Table.Tr>
                       );
-                    })
-                  )}
-                </Table.Tbody>
-              </Table>
-            </ScrollArea>
+                    })}
+                  </Table.Tbody>
+                </Table>
+              </Table.ScrollContainer>
+            )}
 
             <Group align="flex-end" gap="xs" wrap="wrap">
               <TextInput
@@ -1540,17 +1559,36 @@ export function CatPage() {
         {/* 4. 核心、配置、规则库与日志 */}
         <Panel title="核心与配置" icon={Settings2}>
           <Tabs value={activeTab} onChange={(v) => setActiveTab(v || "config")}>
-            <Tabs.List mb="md">
-              <Tabs.Tab value="config" leftSection={<FileCode2 size={14} />}>
+            <Tabs.List
+              mb="md"
+              style={{ flexWrap: "nowrap", overflowX: "auto", overflowY: "hidden" }}
+            >
+              <Tabs.Tab
+                value="config"
+                leftSection={<FileCode2 size={14} />}
+                style={{ flexShrink: 0 }}
+              >
                 订阅与配置
               </Tabs.Tab>
-              <Tabs.Tab value="core" leftSection={<ShieldCheck size={14} />}>
+              <Tabs.Tab
+                value="core"
+                leftSection={<ShieldCheck size={14} />}
+                style={{ flexShrink: 0 }}
+              >
                 核心程序
               </Tabs.Tab>
-              <Tabs.Tab value="data" leftSection={<Database size={14} />}>
+              <Tabs.Tab
+                value="data"
+                leftSection={<Database size={14} />}
+                style={{ flexShrink: 0 }}
+              >
                 规则数据库
               </Tabs.Tab>
-              <Tabs.Tab value="logs" leftSection={<ScrollText size={14} />}>
+              <Tabs.Tab
+                value="logs"
+                leftSection={<ScrollText size={14} />}
+                style={{ flexShrink: 0 }}
+              >
                 运行日志
               </Tabs.Tab>
             </Tabs.List>
@@ -1558,11 +1596,14 @@ export function CatPage() {
             {/* Tab 1: 订阅与 YAML 配置 */}
             <Tabs.Panel value="config">
               <Stack gap="md">
-                <Alert variant="light" color="blue">
-                  导入订阅或上传 YAML 配置后，启动时会自动适配本地监听端口。
+                <Alert variant="light" color="blue" py="xs">
+                  <Text size="xs">
+                    导入订阅或上传 YAML 配置后，启动时会自动适配本地监听端口。
+                  </Text>
                 </Alert>
 
                 <TextInput
+                  size="xs"
                   label="配置订阅链接（HTTP/HTTPS）"
                   placeholder="https://example.com/sub?..."
                   value={subUrl}
@@ -1570,12 +1611,14 @@ export function CatPage() {
                 />
                 <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
                   <TextInput
+                    size="xs"
                     label="配置名称（可选）"
                     placeholder="如：主力订阅"
                     value={subName}
                     onChange={(e) => setSubName(e.currentTarget.value)}
                   />
                   <TextInput
+                    size="xs"
                     label="自定义 User-Agent（可选）"
                     placeholder="留空使用默认"
                     value={subUa}
@@ -1585,23 +1628,26 @@ export function CatPage() {
 
                 <Group gap="xs" wrap="wrap">
                   <Button
-                    leftSection={<Download size={15} />}
+                    size="xs"
+                    leftSection={<Download size={14} />}
                     loading={op.busy}
                     onClick={() => void handleFetchSubscription()}
                   >
                     拉取 / 更新订阅
                   </Button>
                   <Button
+                    size="xs"
                     variant="light"
-                    leftSection={<Upload size={15} />}
+                    leftSection={<Upload size={14} />}
                     disabled={op.busy}
                     onClick={() => yamlInputRef.current?.click()}
                   >
                     上传本地 YAML
                   </Button>
                   <Button
+                    size="xs"
                     variant="light"
-                    leftSection={<Download size={15} />}
+                    leftSection={<Download size={14} />}
                     loading={yamlDownloading}
                     disabled={op.busy || !data?.yaml?.installed}
                     onClick={() => void handleDownloadYaml()}
@@ -1609,8 +1655,9 @@ export function CatPage() {
                     下载当前 YAML
                   </Button>
                   <Button
+                    size="xs"
                     variant="light"
-                    leftSection={<FileCode2 size={15} />}
+                    leftSection={<FileCode2 size={14} />}
                     disabled={op.busy}
                     onClick={() => void openYamlEditor()}
                   >
@@ -1674,11 +1721,11 @@ export function CatPage() {
                       </Text>
                       <Select
                         size="xs"
-                        w={230}
                         allowDeselect={false}
                         value={mirror}
                         disabled={op.busy}
                         onChange={(v) => v && setMirror(v)}
+                        style={{ flex: "1 1 180px", maxWidth: 240 }}
                         data={(data?.presets?.mirrors || []).map((m) => ({
                           value: m.id,
                           label: m.label,
@@ -1707,10 +1754,10 @@ export function CatPage() {
                             <Text size="xs" c="dimmed">
                               {preset.desc}
                             </Text>
-                            <Group gap="xs" wrap="nowrap">
+                            <Group gap="xs" wrap="wrap">
                               <Button
                                 size="xs"
-                                style={{ flex: 1 }}
+                                style={{ flex: "1 1 120px" }}
                                 variant={preset.id === "stable_armv7" ? "filled" : "light"}
                                 leftSection={<Download size={14} />}
                                 loading={installingPreset === preset.id}
@@ -1823,14 +1870,14 @@ export function CatPage() {
                           推荐安装精简三件套（共约 780 KB），轻巧省空间；也可按需单独下载完整版。
                         </Text>
                       </Stack>
-                      <Group gap="xs" wrap="wrap">
+                      <Group gap="xs" wrap="wrap" style={{ width: "100%" }}>
                         <Select
                           size="xs"
-                          w={210}
                           allowDeselect={false}
                           value={mirror}
                           disabled={op.busy}
                           onChange={(v) => v && setMirror(v)}
+                          style={{ flex: "1 1 180px", maxWidth: 230 }}
                           data={(data?.presets?.mirrors || []).map((m) => ({
                             value: m.id,
                             label: m.label,
@@ -1864,7 +1911,7 @@ export function CatPage() {
                               border: "1px solid var(--zwrt-card-border, rgba(128,128,128,0.16))",
                             }}
                           >
-                            <Stack gap={2} style={{ minWidth: 0 }}>
+                            <Stack gap={2} style={{ minWidth: 0, flex: 1 }}>
                               <Group gap={6} wrap="nowrap">
                                 <Text size="xs" fw={600} truncate>
                                   {item.label}
@@ -1873,16 +1920,17 @@ export function CatPage() {
                                   size="xs"
                                   variant="light"
                                   color={item.lite ? "teal" : "gray"}
+                                  style={{ flexShrink: 0 }}
                                 >
                                   {item.size_hint}
                                 </Badge>
                               </Group>
-                              <Text size="xs" c="dimmed" ff="monospace">
+                              <Text size="xs" c="dimmed" ff="monospace" truncate>
                                 {item.filename}
                                 {existing ? ` · 本地 ${formatSize(existing.bytes)}` : ""}
                               </Text>
                             </Stack>
-                            <Group gap={4} wrap="nowrap">
+                            <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
                               <Button
                                 size="compact-xs"
                                 variant="light"
@@ -1968,34 +2016,36 @@ export function CatPage() {
                 </Group>
 
                 {Array.isArray(data?.data_files) && data.data_files.length > 0 ? (
-                  <Table striped verticalSpacing="xs">
-                    <Table.Thead>
-                      <Table.Tr>
-                        <Table.Th>已安装数据文件</Table.Th>
-                        <Table.Th>体积</Table.Th>
-                        <Table.Th style={{ textAlign: "right" }}>操作</Table.Th>
-                      </Table.Tr>
-                    </Table.Thead>
-                    <Table.Tbody>
-                      {data.data_files.map((f) => (
-                        <Table.Tr key={f.name}>
-                          <Table.Td ff="monospace">{f.name}</Table.Td>
-                          <Table.Td>{formatSize(f.bytes)}</Table.Td>
-                          <Table.Td style={{ textAlign: "right" }}>
-                            <ActionIcon
-                              color="red"
-                              variant="subtle"
-                              size="sm"
-                              disabled={op.busy}
-                              onClick={() => void handleDeleteDataFile(f.name)}
-                            >
-                              <Trash2 size={14} />
-                            </ActionIcon>
-                          </Table.Td>
+                  <Table.ScrollContainer minWidth={380}>
+                    <Table striped highlightOnHover verticalSpacing="xs" fz="xs">
+                      <Table.Thead>
+                        <Table.Tr>
+                          <Table.Th>已安装数据文件</Table.Th>
+                          <Table.Th>体积</Table.Th>
+                          <Table.Th ta="right">操作</Table.Th>
                         </Table.Tr>
-                      ))}
-                    </Table.Tbody>
-                  </Table>
+                      </Table.Thead>
+                      <Table.Tbody>
+                        {data.data_files.map((f) => (
+                          <Table.Tr key={f.name}>
+                            <Table.Td ff="monospace">{f.name}</Table.Td>
+                            <Table.Td>{formatSize(f.bytes)}</Table.Td>
+                            <Table.Td ta="right">
+                              <ActionIcon
+                                color="red"
+                                variant="subtle"
+                                size="sm"
+                                disabled={op.busy}
+                                onClick={() => void handleDeleteDataFile(f.name)}
+                              >
+                                <Trash2 size={14} />
+                              </ActionIcon>
+                            </Table.Td>
+                          </Table.Tr>
+                        ))}
+                      </Table.Tbody>
+                    </Table>
+                  </Table.ScrollContainer>
                 ) : (
                   <Text size="xs" c="dimmed">
                     尚未安装任何规则数据库文件，可点击上方「一键安装精简三件套」。
@@ -2068,8 +2118,8 @@ export function CatPage() {
               align="center"
               justify="center"
               gap="sm"
-              h={500}
               style={{
+                height: "min(58vh, 500px)",
                 borderRadius: "var(--mantine-radius-md)",
                 border: "1px solid var(--zwrt-card-border, rgba(128,128,128,0.28))",
                 background: "#111622",
@@ -2086,7 +2136,7 @@ export function CatPage() {
               value={yamlDraft}
               onChange={setYamlDraft}
               disabled={op.busy}
-              height={500}
+              height="min(58vh, 500px)"
               placeholder="在此粘贴或编辑 YAML 配置（包含 proxies / proxy-groups / rules）…"
             />
           )}
