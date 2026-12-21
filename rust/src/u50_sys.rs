@@ -696,6 +696,75 @@ pub fn hostapd_dfs_json(status: &HostapdRadioStatus) -> Value {
     })
 }
 
+pub const MIN_CACHE_HEADROOM_BYTES: u64 = 8 * 1024 * 1024;
+
+#[cfg(unix)]
+pub fn path_storage_stats(path: &Path) -> Option<(u64, u64, u8)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let check_path = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("/"))
+    };
+    let cstr = CString::new(check_path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let bsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total = (stat.f_blocks as u64).saturating_mul(bsize);
+    let free = (stat.f_bavail as u64).saturating_mul(bsize);
+    let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(bsize));
+    let used_pct = if total > 0 {
+        ((used.saturating_mul(100)) / total).min(100) as u8
+    } else {
+        0
+    };
+    Some((free, total, used_pct))
+}
+
+#[cfg(not(unix))]
+pub fn path_storage_stats(_path: &Path) -> Option<(u64, u64, u8)> {
+    None
+}
+
+fn check_storage_headroom_with_free(
+    free: u64,
+    incoming_bytes: u64,
+    existing_bytes: u64,
+) -> Result<(), String> {
+    let effective_free = free.saturating_add(existing_bytes);
+    let required = incoming_bytes.saturating_add(MIN_CACHE_HEADROOM_BYTES);
+    if effective_free < required {
+        return Err(format!(
+            "存储空间不足：当前可用 {:.1} MB，本次写入并预留 8 MB 安全余量需 {:.1} MB（防止存储写满触发系统重置），请先清理部分文件后再试",
+            effective_free as f64 / (1024.0 * 1024.0),
+            required as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(())
+}
+
+/// Ensure writing `incoming_bytes` (replacing `existing_bytes`) leaves at least
+/// 8 MiB free on the target filesystem so `/cache` never hits 100% full (which
+/// causes `touch /cache/WriteFlag` to fail on boot and wipe `/cache`).
+pub fn check_storage_headroom(
+    dir: &Path,
+    incoming_bytes: u64,
+    existing_bytes: u64,
+) -> Result<(), String> {
+    let Some((free, _, _)) = path_storage_stats(dir) else {
+        return Ok(());
+    };
+    check_storage_headroom_with_free(free, incoming_bytes, existing_bytes)
+}
+
 /// On U50 Pro / MU5120 stock firmware, `/etc/initscripts/firmware-ubi-mount.sh`
 /// formats the entire `/cache` UBIFS volume on boot if usage exceeds 35% and
 /// none of `/cache/delta.bin`, `/cache/delta.package`, or `/cache/update.flg`
@@ -1306,5 +1375,15 @@ cac_time_left_seconds=N/A
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_headroom_guard_reserves_8_mib_and_explains_reason() {
+        let mib = 1024 * 1024;
+        assert!(check_storage_headroom_with_free(12 * mib, 4 * mib, 0).is_ok());
+        assert!(check_storage_headroom_with_free(9 * mib, 4 * mib, 3 * mib).is_ok());
+        let err = check_storage_headroom_with_free(9 * mib, 2 * mib, 0).unwrap_err();
+        assert!(err.contains("预留 8 MB 安全余量"));
+        assert!(err.contains("防止存储写满"));
     }
 }

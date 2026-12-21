@@ -49,7 +49,6 @@ pub const MAX_CORE_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DATA_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_YAML_BYTES: usize = 4 * 1024 * 1024;
 const COMPRESS_CORE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
-const MIN_CACHE_HEADROOM_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RUNTIME_LOG_BYTES: u64 = 512 * 1024;
 const KEEP_RUNTIME_LOG_BYTES: usize = 64 * 1024;
 const MAX_SPLIT_CLIENTS: usize = 32;
@@ -2002,6 +2001,12 @@ impl Store {
         sub_ua: Option<String>,
     ) -> Result<Value, String> {
         let decoded = decode_and_validate_yaml(raw)?;
+        let existing = fs::metadata(self.yaml_path()).map(|m| m.len()).unwrap_or(0);
+        crate::u50_sys::check_storage_headroom(
+            &self.cat_dir(),
+            decoded.len() as u64,
+            existing,
+        )?;
         atomic_write_file(&self.yaml_path(), decoded.as_bytes(), 0o600)?;
         if let Some(u) = sub_url {
             self.config.subscription_url = validate_http_url(&u)?;
@@ -2034,7 +2039,7 @@ impl Store {
                 .map(|m| m.len())
                 .unwrap_or(0);
         let _ = crate::u50_sys::ensure_u50_cache_wipe_guard(&self.data_dir);
-        check_storage_headroom(&self.data_dir, &cat_dir, prepared.payload_bytes, existing_size)?;
+        crate::u50_sys::check_storage_headroom(&cat_dir, prepared.payload_bytes, existing_size)?;
 
         let target_path = if prepared.compressed {
             let _ = fs::remove_file(self.core_path());
@@ -2111,7 +2116,7 @@ impl Store {
             if fs::write(&tmp_in, bytes).is_ok() {
                 if let Ok(gz_len) = gzip_compress_file(&tmp_in, &tmp_gz) {
                     if gz_len > 0 && gz_len < bytes.len() as u64 {
-                        check_storage_headroom(&self.data_dir, &dir, gz_len, existing)?;
+                        crate::u50_sys::check_storage_headroom(&dir, gz_len, existing)?;
                         let tmp_dst = dir.join(format!("{safe}.gz.tmp-{}", random_hex(4)));
                         if fs::copy(&tmp_gz, &tmp_dst).is_ok() {
                             #[cfg(unix)]
@@ -2131,7 +2136,7 @@ impl Store {
         }
 
         if !stored_compressed {
-            check_storage_headroom(&self.data_dir, &dir, bytes.len() as u64, existing)?;
+            crate::u50_sys::check_storage_headroom(&dir, bytes.len() as u64, existing)?;
             atomic_write_file(&raw_target, bytes, 0o644)?;
             let _ = fs::remove_file(&gz_target);
         }
@@ -2582,7 +2587,7 @@ impl Store {
         };
         let data_files = self.list_data_files();
         let (cache_free_bytes, cache_total_bytes, cache_used_pct) =
-            path_storage_stats(&self.data_dir).unwrap_or((0, 0, 0));
+            crate::u50_sys::path_storage_stats(&self.data_dir).unwrap_or((0, 0, 0));
         let cache_wipe_protected = crate::u50_sys::is_u50_cache_wipe_protected(&self.data_dir);
 
         json!({
@@ -2816,63 +2821,6 @@ fn data_file_alias(name: &str) -> Option<&'static str> {
         "GeoLite2-ASN.mmdb" => Some("ASN.mmdb"),
         _ => None,
     }
-}
-
-#[cfg(unix)]
-fn path_storage_stats(path: &Path) -> Option<(u64, u64, u8)> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let check_path = if path.exists() {
-        path
-    } else {
-        path.parent().unwrap_or(Path::new("/"))
-    };
-    let cstr = CString::new(check_path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    let bsize = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    let total = (stat.f_blocks as u64).saturating_mul(bsize);
-    let free = (stat.f_bavail as u64).saturating_mul(bsize);
-    let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(bsize));
-    let used_pct = if total > 0 {
-        ((used.saturating_mul(100)) / total).min(100) as u8
-    } else {
-        0
-    };
-    Some((free, total, used_pct))
-}
-
-#[cfg(not(unix))]
-fn path_storage_stats(_path: &Path) -> Option<(u64, u64, u8)> {
-    None
-}
-
-fn check_storage_headroom(
-    _data_dir: &Path,
-    dir: &Path,
-    incoming_bytes: u64,
-    existing_bytes: u64,
-) -> Result<(), String> {
-    let Some((free, _total, _used_pct)) = path_storage_stats(dir) else {
-        return Ok(());
-    };
-    let effective_free = free.saturating_add(existing_bytes);
-    let required = incoming_bytes.saturating_add(MIN_CACHE_HEADROOM_BYTES);
-    if effective_free < required {
-        return Err(format!(
-            "存储空间不足：当前可用 {:.1} MB，本次写入并预留 8 MB 安全空间需 {:.1} MB",
-            effective_free as f64 / (1024.0 * 1024.0),
-            required as f64 / (1024.0 * 1024.0)
-        ));
-    }
-    Ok(())
 }
 
 pub const LITE_PACK_PRESET_IDS: &[&str] = &["country_lite", "geoip_lite", "geosite_lite"];

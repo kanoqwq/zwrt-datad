@@ -2188,6 +2188,7 @@ impl Store {
         &mut self,
         downloads: Vec<(String, Result<String, String>)>,
     ) -> Result<(), String> {
+        let mut headroom_err: Option<String> = None;
         for (id, result) in downloads {
             let cache_path = self.sub_cache_path(&id);
             let Some(sub) = self.config.subscriptions.iter_mut().find(|s| s.id == id) else {
@@ -2197,6 +2198,16 @@ impl Store {
                 Ok(text) => {
                     let count = count_rules_in_text(&text);
                     if let Some(path) = cache_path {
+                        let existing = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        if let Err(err) = crate::u50_sys::check_storage_headroom(
+                            &self.subs_dir,
+                            text.len() as u64,
+                            existing,
+                        ) {
+                            sub.last_error = err.clone();
+                            headroom_err = Some(err);
+                            continue;
+                        }
                         write_atomic_mode(&path, text.as_bytes(), 0o600)?;
                     }
                     sub.rule_count = count;
@@ -2212,6 +2223,9 @@ impl Store {
         self.recompile();
         if self.config.enabled {
             let _ = self.apply_runtime();
+        }
+        if let Some(err) = headroom_err {
+            return Err(err);
         }
         Ok(())
     }

@@ -613,6 +613,13 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
             } else {
                 (WALLPAPER_JPG, WALLPAPER_PNG)
             };
+            let existing = fs::metadata(root.join(WALLPAPER_PNG))
+                .map(|m| m.len())
+                .unwrap_or(0)
+                + fs::metadata(root.join(WALLPAPER_JPG))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+            crate::u50_sys::check_storage_headroom(&root, bytes.len() as u64, existing)?;
             write_atomic(&root.join(keep_name), &bytes)?;
             let _ = fs::remove_file(root.join(drop_name));
         } else if current_wallpaper(&root).is_none()
@@ -823,6 +830,8 @@ fn nes_upload_in(root: &Path, params: &Value) -> Result<Value, String> {
     {
         return Err("refusing to overwrite non-regular file".into());
     }
+    let existing = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    crate::u50_sys::check_storage_headroom(&roms_dir, bytes.len() as u64, existing)?;
     write_atomic(&target, &bytes)?;
     Ok(nes_list_in(root))
 }

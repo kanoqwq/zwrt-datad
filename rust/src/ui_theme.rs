@@ -335,6 +335,14 @@ impl Store {
         }
         let mime = detect_image_mime(bytes)
             .ok_or_else(|| "仅支持 JPG / PNG / WebP / GIF 格式图片".to_owned())?;
+        let existing = fs::metadata(&self.wallpaper_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let dir = self
+            .wallpaper_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"));
+        crate::u50_sys::check_storage_headroom(dir, bytes.len() as u64, existing)?;
         atomic_write(&self.wallpaper_path, bytes)?;
         let ver = now_millis().max(self.theme.wallpaper_version.saturating_add(1));
         self.theme.wallpaper_version = ver;
