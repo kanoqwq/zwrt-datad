@@ -188,6 +188,9 @@ if [ -f /etc/initscripts/firmware-ubi-mount.sh ] && [ ! -e /cache/delta.bin ]; t
     if [ ! -e /cache/delta.package ]; then
         ( umask 022; : >> /cache/delta.package ) 2>/dev/null || true
     fi
+    if [ -f /cache/delta.package ] && [ ! -s /cache/delta.package ]; then
+        chattr +i /cache/delta.package 2>/dev/null || true
+    fi
 fi
 sync
 committed=1

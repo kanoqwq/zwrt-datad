@@ -759,6 +759,27 @@ fn disable_dm_auto_download_if_enabled(cfg_bin: &str) {
     }
 }
 
+fn lock_immutable_empty_guard(guard: &Path) {
+    let Ok(meta) = fs::metadata(guard) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() != 0 {
+        return;
+    }
+    let chattr = ["/bin/chattr", "/usr/bin/chattr"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file());
+    if let Some(bin) = chattr {
+        let _ = std::process::Command::new(bin)
+            .args(["+i"])
+            .arg(guard)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 fn ensure_cache_wipe_guard_in(
     cache_root: &Path,
     mount_script: &Path,
@@ -777,6 +798,7 @@ fn ensure_cache_wipe_guard_in(
     if guard.is_file() {
         if enforce_dm_off {
             disable_dm_auto_download_if_enabled(cfg_bin);
+            lock_immutable_empty_guard(&guard);
         }
         return true;
     }
@@ -791,9 +813,13 @@ fn ensure_cache_wipe_guard_in(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&guard, fs::Permissions::from_mode(0o644));
             }
+            lock_immutable_empty_guard(&guard);
             true
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            lock_immutable_empty_guard(&guard);
+            true
+        }
         Err(_) => false,
     }
 }
