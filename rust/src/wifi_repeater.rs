@@ -2229,6 +2229,11 @@ impl Store {
         Ok(self.status_view())
     }
 
+    pub fn stop_runtime_for_reload(&mut self) {
+        self.config.enabled = false;
+        self.stop_stack();
+    }
+
     fn stop_stack(&mut self) {
         // Restore cellular-only routing before turning the OEM watchdog back on.
         self.teardown_runtime(true);

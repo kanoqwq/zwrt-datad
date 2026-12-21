@@ -317,7 +317,7 @@ textarea {
 }
 .section-icon {
   display: inline-flex;
-  color: #788ba8;
+  color: var(--section-icon, #788ba8);
   flex-shrink: 0;
 }
 .panel-body {
@@ -1642,11 +1642,44 @@ button.overview-summary-tile:focus-visible {
   --mantine-color-dark-light-hover: rgba(15, 23, 42, 0.15);
   --mantine-color-dark-light-color: #1e293b;
 }
+:root[data-mantine-color-scheme="light"][data-theme-glass="on"],
+:root[data-mantine-color-scheme="light"][data-theme-bg="on"] {
+  --ink: #0f172a;
+  --subtle: #334155;
+  --section-icon: #334155;
+  --mantine-color-text: #0f172a;
+  --mantine-color-dimmed: #334155;
+  --inactive-text: #475569;
+  --sidebar-ink: #0f172a;
+  --sidebar-link: #1e293b;
+  --sidebar-link-hover-ink: #090f1a;
+  --sidebar-muted: #334155;
+  --sidebar-caption: #334155;
+  --sidebar-footer: #334155;
+  --sidebar-close: #334155;
+}
+:root[data-mantine-color-scheme="light"][data-theme-bg="on"] .page-title {
+  color: #090f1a;
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.82), 0 0 2px rgba(255, 255, 255, 0.85);
+}
+:root[data-mantine-color-scheme="light"][data-theme-bg="on"] .page-caption {
+  color: #1e293b !important;
+  font-weight: 500;
+  text-shadow: 0 1px 8px rgba(255, 255, 255, 0.88), 0 0 2px rgba(255, 255, 255, 0.92);
+}
+:root[data-mantine-color-scheme="dark"][data-theme-bg="on"] .page-title {
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.55);
+}
+:root[data-mantine-color-scheme="dark"][data-theme-bg="on"] .page-caption {
+  color: rgba(226, 232, 240, 0.86) !important;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
+}
 :root[data-mantine-color-scheme][data-theme-glass="on"][data-theme-bg="on"] {
   --glass-border: rgba(255, 255, 255, 0.52);
   --glass-divider: rgba(15, 23, 42, 0.09);
 }
 :root[data-mantine-color-scheme="dark"][data-theme-glass="on"] {
+  --section-icon: #9fb0ca;
   --glass-surface-rgb: 24, 31, 44;
   --glass-sidebar-rgb: 18, 24, 37;
   --glass-sub-rgb: 30, 39, 56;
@@ -2320,6 +2353,7 @@ button.overview-summary-tile:focus-visible {
 :root[data-mantine-color-scheme][data-text-boost="up"] {
   --ink: color-mix(in srgb, #202b3f, #000000 var(--tb-ink-mix, 0%));
   --subtle: color-mix(in srgb, #8c96a6, #0f172a var(--tb-sub-mix, 0%));
+  --section-icon: color-mix(in srgb, #788ba8, #0f172a var(--tb-sub-mix, 0%));
   --mantine-color-text: var(--ink);
   --mantine-color-dimmed: var(--subtle);
   --sidebar-ink: color-mix(in srgb, #1e293b, #000000 var(--tb-ink-mix, 0%));
@@ -2328,9 +2362,23 @@ button.overview-summary-tile:focus-visible {
   --sidebar-caption: color-mix(in srgb, #8a97ab, #0f172a var(--tb-sub-mix, 0%));
   --sidebar-footer: color-mix(in srgb, #8a97ab, #0f172a var(--tb-sub-mix, 0%));
 }
+:root[data-mantine-color-scheme="light"][data-theme-glass="on"][data-text-boost="up"],
+:root[data-mantine-color-scheme="light"][data-theme-bg="on"][data-text-boost="up"] {
+  --ink: color-mix(in srgb, #0f172a, #000000 var(--tb-ink-mix, 0%));
+  --subtle: color-mix(in srgb, #334155, #090f1a var(--tb-sub-mix, 0%));
+  --section-icon: color-mix(in srgb, #334155, #090f1a var(--tb-sub-mix, 0%));
+  --mantine-color-text: var(--ink);
+  --mantine-color-dimmed: var(--subtle);
+  --sidebar-ink: color-mix(in srgb, #0f172a, #000000 var(--tb-ink-mix, 0%));
+  --sidebar-link: color-mix(in srgb, #1e293b, #090f1a var(--tb-sub-mix, 0%));
+  --sidebar-muted: color-mix(in srgb, #334155, #090f1a var(--tb-sub-mix, 0%));
+  --sidebar-caption: color-mix(in srgb, #334155, #090f1a var(--tb-sub-mix, 0%));
+  --sidebar-footer: color-mix(in srgb, #334155, #090f1a var(--tb-sub-mix, 0%));
+}
 :root[data-mantine-color-scheme="dark"][data-text-boost="up"] {
   --ink: color-mix(in srgb, #e3e9f3, #ffffff var(--tb-ink-mix, 0%));
   --subtle: color-mix(in srgb, #8d98ab, #f1f5ff var(--tb-sub-mix, 0%));
+  --section-icon: color-mix(in srgb, #9fb0ca, #f1f5ff var(--tb-sub-mix, 0%));
   --mantine-color-text: var(--ink);
   --mantine-color-dimmed: var(--subtle);
   --sidebar-ink: color-mix(in srgb, #f1f4fc, #ffffff var(--tb-ink-mix, 0%));
@@ -2350,10 +2398,21 @@ button.overview-summary-tile:focus-visible {
 :root[data-mantine-color-scheme][data-text-boost="down"] {
   --ink: color-mix(in srgb, #202b3f, #64748b var(--tb-dim-mix, 0%));
   --subtle: color-mix(in srgb, #8c96a6, #cbd5e1 var(--tb-dim-mix, 0%));
+  --section-icon: color-mix(in srgb, #788ba8, #cbd5e1 var(--tb-dim-mix, 0%));
   --mantine-color-text: var(--ink);
   --mantine-color-dimmed: var(--subtle);
   --sidebar-ink: color-mix(in srgb, #1e293b, #64748b var(--tb-dim-mix, 0%));
   --sidebar-link: color-mix(in srgb, #52627a, #94a3b8 var(--tb-dim-mix, 0%));
+}
+:root[data-mantine-color-scheme="light"][data-theme-glass="on"][data-text-boost="down"],
+:root[data-mantine-color-scheme="light"][data-theme-bg="on"][data-text-boost="down"] {
+  --ink: color-mix(in srgb, #0f172a, #475569 var(--tb-dim-mix, 0%));
+  --subtle: color-mix(in srgb, #334155, #64748b var(--tb-dim-mix, 0%));
+  --section-icon: color-mix(in srgb, #334155, #64748b var(--tb-dim-mix, 0%));
+  --mantine-color-text: var(--ink);
+  --mantine-color-dimmed: var(--subtle);
+  --sidebar-ink: color-mix(in srgb, #0f172a, #475569 var(--tb-dim-mix, 0%));
+  --sidebar-link: color-mix(in srgb, #1e293b, #64748b var(--tb-dim-mix, 0%));
 }
 :root[data-mantine-color-scheme="dark"][data-text-boost="down"] {
   --ink: color-mix(in srgb, #e3e9f3, #64748b var(--tb-dim-mix, 0%));

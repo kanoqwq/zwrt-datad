@@ -22,6 +22,7 @@ import { BarChart } from "@mantine/charts";
 import { useMediaQuery } from "@mantine/hooks";
 import {
   Activity,
+  Archive,
   ArrowRight,
   BatteryCharging,
   Cat,
@@ -121,6 +122,7 @@ export const SETTINGS_GROUPS = [
     [
       ["shell", "Root Shell", Terminal],
       ["ota", "datad 更新", HardDrive],
+      ["backup", "配置备份与恢复", Archive],
       ["efs", "EFS 管理器", FolderOpen],
       ["nv", "NV 工具", Database],
       ["nms", "NMS 远程管理", Globe],

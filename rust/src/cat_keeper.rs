@@ -2388,6 +2388,11 @@ impl Store {
         self.started_at = None;
     }
 
+    pub fn stop_runtime_for_reload(&mut self) {
+        self.config.enabled = false;
+        self.stop_runtime_only();
+    }
+
     pub fn restart_core_and_firewall(&mut self) -> Result<Value, String> {
         if !self.config.enabled {
             self.stop_runtime_only();

@@ -194,6 +194,12 @@ impl TtlStore {
         fs::rename(&tmp, &self.path).map_err(|e| format!("保存配置失败: {e}"))
     }
 
+    pub fn teardown_runtime_for_reload(&mut self) {
+        self.config.enabled = false;
+        self.config.tcp_congestion = "default".to_owned();
+        let _ = self.apply_runtime();
+    }
+
     pub fn apply_runtime(&mut self) -> Result<(), String> {
         // 1) TCP congestion control
         let (_, avail, _) = read_tcp_congestion_info();

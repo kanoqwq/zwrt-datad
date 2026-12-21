@@ -630,15 +630,24 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
         write_atomic(&root.join(WALLPAPER_CFG), cfg.as_bytes())?;
     }
 
+    notify_reload_in(&root);
+    Ok(status())
+}
+
+pub fn notify_reload() {
+    notify_reload_in(&dir());
+}
+
+fn notify_reload_in(root: &Path) {
     #[cfg(unix)]
     {
-        // Notify the running DevUI main process via SIGUSR1 for instant live reload.
-        let pids = find_pids(&root);
+        let pids = find_pids(root);
         if let Some(&main_pid) = pids.first() {
             let _ = send_signal(main_pid, libc::SIGUSR1);
         }
     }
-    Ok(status())
+    #[cfg(not(unix))]
+    let _ = root;
 }
 
 fn sanitize_nes_filename(raw: &str) -> Result<String, String> {

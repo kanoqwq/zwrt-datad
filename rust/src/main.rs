@@ -10,6 +10,7 @@ mod cloud_panel;
 mod cloud_shell;
 mod cloud_update;
 mod command;
+mod config_backup;
 mod control;
 mod cooling;
 mod cpu_tune;

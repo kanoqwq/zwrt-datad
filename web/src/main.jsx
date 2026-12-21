@@ -107,6 +107,7 @@ import {
   Zap,
   Settings,
   Antenna,
+  Archive,
   MessageSquare,
   Network,
 } from "lucide-react";
@@ -160,6 +161,7 @@ const loadTtl = () => import("./ttl-page.jsx");
 const loadCpu = () => import("./cpu-page.jsx");
 const loadNfc = () => import("./nfc-page.jsx");
 const loadModemFeatures = () => import("./modem-features-page.jsx");
+const loadBackup = () => import("./backup-page.jsx");
 const loadTools = () => import("./device-tools.jsx");
 const pagePrefetchers = {
   overview: loadOverview,
@@ -196,6 +198,7 @@ const pagePrefetchers = {
   adblock: loadAdblock,
   shell: loadTools,
   ota: loadTools,
+  backup: loadBackup,
   oem: loadTools,
   password: loadTools,
 };
@@ -248,6 +251,7 @@ const TtlPage = lazyExport(loadTtl, "TtlPage");
 const CpuPage = lazyExport(loadCpu, "CpuPage");
 const NfcPage = lazyExport(loadNfc, "NfcPage");
 const ModemFeaturesPage = lazyExport(loadModemFeatures, "ModemFeaturesPage");
+const BackupPage = lazyExport(loadBackup, "BackupPage");
 const toolsPages = Object.fromEntries(
   ["Shell", "Ota", "Oem", "Password"].map((name) => [
     name.toLowerCase(),
@@ -325,6 +329,7 @@ const pages = [
     ["recovery", "断网自动恢复", RefreshCw],
     ["shell", "Root Shell", Terminal],
     ["ota", "datad 更新", HardDrive],
+    ["backup", "配置备份与恢复", Archive],
     ["nms", "NMS 远程管理", Globe],
     ["oem", "官方后台避让", Shield],
     ["password", "修改后台密码", KeyRound],
@@ -362,6 +367,7 @@ function PageContent({ page }) {
     adblock: AdblockPage,
     ttl: TtlPage,
     cpu: CpuPage,
+    backup: BackupPage,
     ...settingsPages,
     ...automationPages,
     ...toolsPages,
@@ -1558,7 +1564,7 @@ function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
                       >
                         {item.label}
                       </Title>
-                      <Text size="sm" c="dimmed" mt={7}>
+                      <Text size="sm" c="dimmed" mt={7} className="page-caption">
                         {item.caption}
                       </Text>
                     </Box>

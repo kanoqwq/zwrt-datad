@@ -1946,6 +1946,11 @@ impl Store {
             && firewall_jump_present(&self.config)
     }
 
+    pub fn teardown_runtime_for_reload(&mut self) {
+        self.config.enabled = false;
+        let _ = self.apply_runtime();
+    }
+
     pub fn apply_runtime(&mut self) -> Result<&'static str, String> {
         if !dnsmasq_supported() {
             self.firewall_active = false;

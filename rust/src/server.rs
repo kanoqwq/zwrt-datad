@@ -1345,6 +1345,15 @@ impl App {
                 post(cat_mode_post).layer(RequestBodyLimitLayer::new(512)),
             )
             .route("/cat/logs", get(cat_logs_get))
+            .route("/backup/status", get(backup_status_get))
+            .route(
+                "/backup/export",
+                post(backup_export_post).layer(RequestBodyLimitLayer::new(2048)),
+            )
+            .route(
+                "/backup/reset",
+                post(backup_reset_post).layer(RequestBodyLimitLayer::new(2048)),
+            )
             .route(
                 "/tasks",
                 get(tasks_get)
@@ -1456,6 +1465,20 @@ impl App {
                 .layer(middleware::from_fn_with_state(self.clone(), authenticate));
         }
         router = router.merge(cat_upload_router);
+        let mut backup_upload_router = Router::new()
+            .route("/backup/inspect", post(backup_inspect_post))
+            .route("/backup/restore", post(backup_restore_post))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                crate::config_backup::MAX_BACKUP_COMPRESSED_BYTES,
+            ))
+            .layer(RequestBodyLimitLayer::new(
+                crate::config_backup::MAX_BACKUP_COMPRESSED_BYTES,
+            ));
+        if require_auth {
+            backup_upload_router = backup_upload_router
+                .layer(middleware::from_fn_with_state(self.clone(), authenticate));
+        }
+        router = router.merge(backup_upload_router);
         // Only the fixed public application shell is outside API authentication.
         // Data, modem operations and long-lived streams retain their existing guards.
         #[cfg(feature = "web-ui")]
@@ -5374,6 +5397,336 @@ async fn cat_logs_get(State(app): State<App>, headers: HeaderMap) -> Response {
     .await
     .unwrap_or_default();
     task_app_reply(StatusCode::OK, json!({ "lines": lines }))
+}
+
+#[derive(Deserialize)]
+struct BackupRestoreQuery {
+    #[serde(default)]
+    categories: Option<String>,
+    #[serde(default = "backup_default_true")]
+    replace_existing: bool,
+}
+
+fn backup_default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct BackupResetInput {
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    confirm: String,
+}
+
+fn parse_category_csv(raw: Option<&str>) -> Option<std::collections::BTreeSet<crate::config_backup::ConfigCategory>> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let set: std::collections::BTreeSet<_> = s
+        .split(',')
+        .filter_map(crate::config_backup::ConfigCategory::from_id)
+        .collect();
+    if set.is_empty() { None } else { Some(set) }
+}
+
+async fn teardown_live_engines_for_reload(app: &App) {
+    {
+        let cat = app.inner.cat_keeper.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut g) = cat.lock() {
+                g.stop_runtime_for_reload();
+            }
+        })
+        .await;
+    }
+    {
+        let rep = app.inner.wifi_repeater.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut g) = rep.lock() {
+                g.stop_runtime_for_reload();
+            }
+        })
+        .await;
+    }
+    {
+        let _ = std::fs::remove_file("/tmp/dnsmasq.d/zwrt-static-leases.conf");
+        let mut ab = app.inner.adblock.lock().await;
+        ab.teardown_runtime_for_reload();
+    }
+    {
+        let mut ttl = app.inner.ttl.lock().await;
+        ttl.teardown_runtime_for_reload();
+    }
+}
+
+fn schedule_self_restart() {
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        #[cfg(unix)]
+        {
+            let has_systemd = std::process::Command::new("systemctl")
+                .args(["is-active", "--quiet", "zwrt-datad.service"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if has_systemd {
+                std::process::exit(75);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "sleep 1; exec \"$@\"", "zwrt-reexec"])
+                    .arg(exe)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                let _ = cmd.spawn();
+            }
+        }
+        std::process::exit(0);
+    });
+}
+
+async fn backup_status_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let data_dir = app.inner._data_dir.clone();
+    let devui_dir = crate::u50_devui::dir();
+    let view = tokio::task::spawn_blocking(move || {
+        let devui_opt = devui_dir.is_dir().then_some(devui_dir.as_path());
+        crate::config_backup::status_json(&data_dir, devui_opt)
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+    task_app_reply(StatusCode::OK, view)
+}
+
+async fn backup_export_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(selection): Json<crate::config_backup::BackupSelection>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let data_dir = app.inner._data_dir.clone();
+    let devui_dir = crate::u50_devui::dir();
+    let model = {
+        let snap = app.inner.snapshot.read().await;
+        snap.fields
+            .get("device")
+            .and_then(|d| d.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or("zwrt")
+            .to_owned()
+    };
+    let app_ver = DatadVersion::default().version.to_owned();
+    let res = tokio::task::spawn_blocking(move || {
+        let devui_opt = devui_dir.is_dir().then_some(devui_dir.as_path());
+        crate::config_backup::export_backup(&data_dir, devui_opt, &selection, &app_ver, &model)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("导出任务异常: {e}")));
+
+    match res {
+        Ok((gz, count)) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let filename = format!("zwrt-datad-backup-{ts}.datadBackup");
+            let mut resp = Response::new(axum::body::Body::from(gz));
+            *resp.status_mut() = StatusCode::OK;
+            let hdrs = resp.headers_mut();
+            hdrs.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/gzip"),
+            );
+            if let Ok(val) = axum::http::HeaderValue::from_str(&format!(
+                "attachment; filename=\"{filename}\""
+            )) {
+                hdrs.insert(axum::http::header::CONTENT_DISPOSITION, val);
+            }
+            if let Ok(val) = axum::http::HeaderValue::from_str(&count.to_string()) {
+                hdrs.insert(
+                    axum::http::header::HeaderName::from_static("x-backup-entry-count"),
+                    val,
+                );
+            }
+            resp
+        }
+        Err(msg) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"code": "backup_export_failed", "message": msg}, "message": msg}),
+        ),
+    }
+}
+
+async fn backup_inspect_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let raw = body.to_vec();
+    let res = tokio::task::spawn_blocking(move || crate::config_backup::inspect_backup(&raw))
+        .await
+        .unwrap_or_else(|e| Err(format!("解析任务异常: {e}")));
+    match res {
+        Ok(info) => task_app_reply(StatusCode::OK, json!(info)),
+        Err(msg) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"code": "backup_invalid", "message": msg}, "message": msg}),
+        ),
+    }
+}
+
+async fn backup_restore_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<BackupRestoreQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let raw = body.to_vec();
+    // Validate the archive BEFORE stopping live engines!
+    let precheck = {
+        let copy = raw.clone();
+        tokio::task::spawn_blocking(move || crate::config_backup::inspect_backup(&copy))
+            .await
+            .unwrap_or_else(|e| Err(format!("校验任务异常: {e}")))
+    };
+    if let Err(msg) = precheck {
+        return task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "backup_invalid", "message": msg}),
+        );
+    }
+
+    let allowed = parse_category_csv(query.categories.as_deref());
+    let touches_settings = allowed
+        .as_ref()
+        .is_none_or(|s| s.contains(&crate::config_backup::ConfigCategory::Settings));
+    if touches_settings {
+        teardown_live_engines_for_reload(&app).await;
+    }
+
+    let data_dir = app.inner._data_dir.clone();
+    let devui_dir = crate::u50_devui::dir();
+    let replace_existing = query.replace_existing;
+    let res = tokio::task::spawn_blocking(move || {
+        let devui_opt = devui_dir.is_dir().then_some(devui_dir.as_path());
+        crate::config_backup::apply_restore(
+            &data_dir,
+            devui_opt,
+            &raw,
+            allowed.as_ref(),
+            replace_existing,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("恢复任务异常: {e}")));
+
+    match res {
+        Ok(summary) => {
+            if summary.touched_devui {
+                crate::u50_devui::notify_reload();
+            }
+            schedule_self_restart();
+            task_app_reply(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "restarting": true,
+                    "restored_count": summary.restored_count,
+                    "removed_count": summary.removed_count,
+                    "restored_paths": summary.restored_paths,
+                    "removed_paths": summary.removed_paths,
+                    "message": format!(
+                        "已恢复 {} 项配置，后台服务将在 3 秒内自动重启生效",
+                        summary.restored_count
+                    ),
+                }),
+            )
+        }
+        Err(msg) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"code": "backup_restore_failed", "message": msg}, "message": msg}),
+        ),
+    }
+}
+
+async fn backup_reset_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<BackupResetInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if input.confirm.trim() != "RESET" {
+        return task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "confirm_required", "message": "需要确认重置操作"}),
+        );
+    }
+    let cats: std::collections::BTreeSet<_> = input
+        .categories
+        .iter()
+        .filter_map(|s| crate::config_backup::ConfigCategory::from_id(s))
+        .collect();
+    if cats.is_empty() {
+        return task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "empty_categories", "message": "请至少选择一项要重置的分类"}),
+        );
+    }
+    if cats.contains(&crate::config_backup::ConfigCategory::Settings) {
+        teardown_live_engines_for_reload(&app).await;
+    }
+
+    let data_dir = app.inner._data_dir.clone();
+    let devui_dir = crate::u50_devui::dir();
+    let res = tokio::task::spawn_blocking(move || {
+        let devui_opt = devui_dir.is_dir().then_some(devui_dir.as_path());
+        crate::config_backup::apply_reset(&data_dir, devui_opt, &cats)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("重置任务异常: {e}")));
+
+    match res {
+        Ok(summary) => {
+            if summary.touched_devui {
+                crate::u50_devui::notify_reload();
+            }
+            schedule_self_restart();
+            task_app_reply(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "restarting": true,
+                    "removed_count": summary.removed_count,
+                    "removed_paths": summary.removed_paths,
+                    "message": format!(
+                        "已重置 {} 项配置，后台服务将在 3 秒内自动重启恢复默认",
+                        summary.removed_count
+                    ),
+                }),
+            )
+        }
+        Err(msg) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"code": "backup_reset_failed", "message": msg}, "message": msg}),
+        ),
+    }
 }
 
 async fn tasks_get(State(app): State<App>, headers: HeaderMap) -> Response {
