@@ -116,6 +116,8 @@ const HARD_EXCLUDED_TOP_LEVEL: &[&str] = &[
     "key.json",
     "ota-state.json",
     "cloud-update.json",
+    "diag-status.json",
+    "diag-stream-status.json",
 ];
 
 /// Top-level JSON files classified as optional history (not core settings).
@@ -732,6 +734,10 @@ pub fn export_backup(
         });
     }
 
+    if entries.is_empty() {
+        return Err("所选分类当前没有可导出的配置文件".to_owned());
+    }
+
     let bundle_sha256 = compute_bundle_sha256(&entries);
     let count = entries.len();
     let archive = BackupArchive {
@@ -871,6 +877,53 @@ pub struct RestoreSummary {
     pub restored_paths: Vec<String>,
     pub removed_paths: Vec<String>,
     pub touched_devui: bool,
+}
+
+/// Run ALL non-destructive restore checks (gzip/JSON/SHA-256 integrity,
+/// non-empty category match, symlink safety, and 8 MiB storage headroom)
+/// BEFORE stopping live network/proxy engines.
+pub fn preflight_restore(
+    data_dir: &Path,
+    devui_dir: Option<&Path>,
+    gz: &[u8],
+    allowed_categories: Option<&BTreeSet<ConfigCategory>>,
+) -> Result<usize, String> {
+    let parsed = parse_and_verify_backup(gz)?;
+    let selected: Vec<&VerifiedEntry> = parsed
+        .entries
+        .iter()
+        .filter(|e| {
+            allowed_categories
+                .map(|set| set.contains(&e.classified.category))
+                .unwrap_or(true)
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err("所选分类在备份文件中没有可恢复的配置项".to_owned());
+    }
+    let mut incoming_total = 0u64;
+    let mut existing_total = 0u64;
+    for e in &selected {
+        let Some(root) = e.classified.scope.root(data_dir, devui_dir) else {
+            continue;
+        };
+        if e.classified.scope == EntryScope::Devui && !root.is_dir() {
+            continue;
+        }
+        let target = root.join(&e.classified.rel_path);
+        if fs::symlink_metadata(&target)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!("拒绝写入符号链接目标：{}", e.classified.rel_path));
+        }
+        incoming_total = incoming_total.saturating_add(e.bytes.len() as u64);
+        existing_total = existing_total.saturating_add(
+            fs::metadata(&target).map(|m| m.len()).unwrap_or(0),
+        );
+    }
+    crate::u50_sys::check_storage_headroom(data_dir, incoming_total, existing_total)?;
+    Ok(selected.len())
 }
 
 pub fn apply_restore(
@@ -1154,6 +1207,22 @@ mod tests {
         // Protected files MUST remain untouched!
         assert_eq!(fs::read(data.join("key.json")).unwrap(), br#"{"id":"keep-me"}"#);
         assert_eq!(fs::read(data.join("cat/core.gz")).unwrap(), b"keep-core");
+
+        // Empty category selection with no matching files must be rejected cleanly
+        let only_cloud = BackupSelection {
+            include_settings: false,
+            include_wallpaper: false,
+            include_devui: false,
+            include_history: false,
+            include_cloud: true,
+        };
+        assert!(export_backup(&data, Some(&devui), &only_cloud, "99999", "MU5120").is_err());
+
+        // Preflight rejects mismatched categories before touching disk
+        let mut only_history = BTreeSet::new();
+        only_history.insert(ConfigCategory::History);
+        assert!(preflight_restore(&data, Some(&devui), &gz, Some(&only_history)).is_err());
+        assert_eq!(preflight_restore(&data, Some(&devui), &gz, None).unwrap(), 5);
 
         // Add a stale extra setting, then restore with replace_existing=true
         fs::write(data.join("stale-extra.json"), br#"{"old":1}"#).unwrap();

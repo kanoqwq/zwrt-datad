@@ -73,6 +73,7 @@ export function BackupPage() {
   const [replaceExisting, setReplaceExisting] = useState(true);
   const [restoreModalOpen, setRestoreModalOpen] = useState(false);
   const resetFileRef = useRef(null);
+  const inspectSeqRef = useRef(0);
 
   // Reset state
   const [resetOpts, setResetOpts] = useState({
@@ -100,23 +101,38 @@ export function BackupPage() {
     setRestartingMsg(headline);
     if (reconnectTimerRef.current) clearInterval(reconnectTimerRef.current);
     let attempts = 0;
+    let sawDown = false;
     const started = Date.now();
+    const healthUrl = api.url("/healthz");
     reconnectTimerRef.current = setInterval(async () => {
       attempts += 1;
-      if (Date.now() - started < 2800) return;
+      const elapsed = Date.now() - started;
+      if (elapsed < 1200) return;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 2000);
       try {
-        await api.request("/version", { timeout: 2500 });
-        clearInterval(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-        setRestartingMsg("");
-        window.location.reload();
-      } catch {
-        if (attempts >= 25) {
+        const res = await fetch(healthUrl, {
+          cache: "no-store",
+          credentials: "omit",
+          signal: ac.signal,
+        });
+        if (res.ok && (sawDown || elapsed >= 3600)) {
           clearInterval(reconnectTimerRef.current);
           reconnectTimerRef.current = null;
           setRestartingMsg("");
-          notify("后台重启中，请稍后手动刷新页面确认最新配置", false);
+          window.location.reload();
+          return;
         }
+      } catch {
+        sawDown = true;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (attempts >= 40) {
+        clearInterval(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+        setRestartingMsg("");
+        notify("后台重启时间较长，请稍后手动刷新页面确认最新配置", false);
       }
     }, 1000);
   };
@@ -159,6 +175,7 @@ export function BackupPage() {
 
   const handlePickBackup = async (file) => {
     if (!file) return;
+    const seq = ++inspectSeqRef.current;
     setPickedFile(file);
     setInspectInfo(null);
     setInspectError("");
@@ -170,19 +187,23 @@ export function BackupPage() {
         timeout: 60000,
         headers: { "Content-Type": "application/gzip" },
       });
+      if (seq !== inspectSeqRef.current) return;
       setInspectInfo(info);
       setRestoreCats((info?.categories || []).map((c) => c.id));
     } catch (e) {
+      if (seq !== inspectSeqRef.current) return;
       setInspectError(String(e?.message || e || "备份文件校验失败"));
     } finally {
-      setInspecting(false);
+      if (seq === inspectSeqRef.current) setInspecting(false);
     }
   };
 
   const clearPickedBackup = () => {
+    inspectSeqRef.current += 1;
     setPickedFile(null);
     setInspectInfo(null);
     setInspectError("");
+    setInspecting(false);
     setRestoreCats([]);
     resetFileRef.current?.();
   };
@@ -206,7 +227,7 @@ export function BackupPage() {
         if (res?.restarting) {
           waitForRestartAndReload("配置已写入，后台服务正在自动重启生效…");
         } else {
-          await resource.reload();
+          await resource.refresh();
         }
       },
       { write: true },
@@ -234,7 +255,7 @@ export function BackupPage() {
         if (res?.restarting) {
           waitForRestartAndReload("已清除选定配置，后台服务正在自动重启恢复默认…");
         } else {
-          await resource.reload();
+          await resource.refresh();
         }
       },
       { write: true },
@@ -244,6 +265,13 @@ export function BackupPage() {
   const data = resource.data;
   const categories = data?.categories || [];
   const catById = Object.fromEntries(categories.map((c) => [c.id, c]));
+  const selectedExportCount = [
+    ["include_settings", "settings"],
+    ["include_wallpaper", "wallpaper"],
+    ["include_devui", "devui"],
+    ["include_history", "history"],
+    ["include_cloud", "cloud"],
+  ].reduce((sum, [optKey, catId]) => sum + (exportOpts[optKey] ? (catById[catId]?.count ?? 0) : 0), 0);
 
   return (
     <Stack>
@@ -327,10 +355,11 @@ export function BackupPage() {
               <Button
                 size="xs"
                 leftSection={<Download size={14} />}
+                disabled={selectedExportCount === 0 || op.busy}
                 loading={op.busy}
                 onClick={handleExport}
               >
-                导出 .datadBackup 备份
+                导出 .datadBackup 备份{selectedExportCount > 0 ? `（${selectedExportCount} 项）` : ""}
               </Button>
             </Group>
 
@@ -410,7 +439,7 @@ export function BackupPage() {
               <FileButton
                 resetRef={resetFileRef}
                 onChange={handlePickBackup}
-                accept=".datadBackup,.gz,application/gzip,application/octet-stream"
+                accept=".datadBackup,.datadbackup,.gz,application/gzip,application/octet-stream"
               >
                 {(props) => (
                   <Button
@@ -465,20 +494,26 @@ export function BackupPage() {
                   </Group>
 
                   <Group gap="sm" wrap="wrap">
-                    {(inspectInfo.categories || []).map((cat) => (
-                      <Checkbox
-                        key={cat.id}
-                        size="xs"
-                        label={`${cat.label} (${cat.count} 项 · ${formatBytes(cat.bytes)})`}
-                        checked={restoreCats.includes(cat.id)}
-                        onChange={(e) => {
-                          const on = e.currentTarget.checked;
-                          setRestoreCats((prev) =>
-                            on ? [...new Set([...prev, cat.id])] : prev.filter((x) => x !== cat.id),
-                          );
-                        }}
-                      />
-                    ))}
+                    {(inspectInfo.categories || []).length === 0 ? (
+                      <Text size="xs" c="dimmed">
+                        该备份文件不包含可恢复的配置分类。
+                      </Text>
+                    ) : (
+                      (inspectInfo.categories || []).map((cat) => (
+                        <Checkbox
+                          key={cat.id}
+                          size="xs"
+                          label={`${cat.label} (${cat.count} 项 · ${formatBytes(cat.bytes)})`}
+                          checked={restoreCats.includes(cat.id)}
+                          onChange={(e) => {
+                            const on = e.currentTarget.checked;
+                            setRestoreCats((prev) =>
+                              on ? [...new Set([...prev, cat.id])] : prev.filter((x) => x !== cat.id),
+                            );
+                          }}
+                        />
+                      ))
+                    )}
                   </Group>
 
                   <Group justify="space-between" align="center" wrap="wrap" gap="xs">

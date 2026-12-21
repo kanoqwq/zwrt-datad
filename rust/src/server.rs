@@ -5561,7 +5561,7 @@ async fn backup_export_post(
         }
         Err(msg) => task_app_reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": {"code": "backup_export_failed", "message": msg}, "message": msg}),
+            json!({"ok": false, "error": {"code": "backup_export_failed", "message": msg}, "message": msg}),
         ),
     }
 }
@@ -5582,7 +5582,7 @@ async fn backup_inspect_post(
         Ok(info) => task_app_reply(StatusCode::OK, json!(info)),
         Err(msg) => task_app_reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": {"code": "backup_invalid", "message": msg}, "message": msg}),
+            json!({"ok": false, "error": {"code": "backup_invalid", "message": msg}, "message": msg}),
         ),
     }
 }
@@ -5597,21 +5597,31 @@ async fn backup_restore_post(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let raw = body.to_vec();
-    // Validate the archive BEFORE stopping live engines!
+    let allowed = parse_category_csv(query.categories.as_deref());
+    let data_dir = app.inner._data_dir.clone();
+    let devui_dir = crate::u50_devui::dir();
+
+    // Run ALL non-destructive checks (integrity, matching categories, symlink safety,
+    // and 8 MiB storage headroom) BEFORE stopping live engines!
     let precheck = {
         let copy = raw.clone();
-        tokio::task::spawn_blocking(move || crate::config_backup::inspect_backup(&copy))
-            .await
-            .unwrap_or_else(|e| Err(format!("校验任务异常: {e}")))
+        let data_dir_c = data_dir.clone();
+        let devui_dir_c = devui_dir.clone();
+        let allowed_c = allowed.clone();
+        tokio::task::spawn_blocking(move || {
+            let devui_opt = devui_dir_c.is_dir().then_some(devui_dir_c.as_path());
+            crate::config_backup::preflight_restore(&data_dir_c, devui_opt, &copy, allowed_c.as_ref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("校验任务异常: {e}")))
     };
     if let Err(msg) = precheck {
         return task_app_reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": "backup_invalid", "message": msg}),
+            json!({"ok": false, "error": {"code": "backup_invalid", "message": msg}, "message": msg}),
         );
     }
 
-    let allowed = parse_category_csv(query.categories.as_deref());
     let touches_settings = allowed
         .as_ref()
         .is_none_or(|s| s.contains(&crate::config_backup::ConfigCategory::Settings));
@@ -5619,8 +5629,6 @@ async fn backup_restore_post(
         teardown_live_engines_for_reload(&app).await;
     }
 
-    let data_dir = app.inner._data_dir.clone();
-    let devui_dir = crate::u50_devui::dir();
     let replace_existing = query.replace_existing;
     let res = tokio::task::spawn_blocking(move || {
         let devui_opt = devui_dir.is_dir().then_some(devui_dir.as_path());
@@ -5659,7 +5667,7 @@ async fn backup_restore_post(
         }
         Err(msg) => task_app_reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": {"code": "backup_restore_failed", "message": msg}, "message": msg}),
+            json!({"ok": false, "error": {"code": "backup_restore_failed", "message": msg}, "message": msg}),
         ),
     }
 }
@@ -5675,7 +5683,7 @@ async fn backup_reset_post(
     if input.confirm.trim() != "RESET" {
         return task_app_reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": "confirm_required", "message": "需要确认重置操作"}),
+            json!({"ok": false, "error": {"code": "confirm_required", "message": "需要确认重置操作"}, "message": "需要确认重置操作"}),
         );
     }
     let cats: std::collections::BTreeSet<_> = input
@@ -5686,7 +5694,7 @@ async fn backup_reset_post(
     if cats.is_empty() {
         return task_app_reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": "empty_categories", "message": "请至少选择一项要重置的分类"}),
+            json!({"ok": false, "error": {"code": "empty_categories", "message": "请至少选择一项要重置的分类"}, "message": "请至少选择一项要重置的分类"}),
         );
     }
     if cats.contains(&crate::config_backup::ConfigCategory::Settings) {
@@ -5724,7 +5732,7 @@ async fn backup_reset_post(
         }
         Err(msg) => task_app_reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": {"code": "backup_reset_failed", "message": msg}, "message": msg}),
+            json!({"ok": false, "error": {"code": "backup_reset_failed", "message": msg}, "message": msg}),
         ),
     }
 }
