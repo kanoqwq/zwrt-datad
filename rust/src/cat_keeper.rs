@@ -2855,12 +2855,12 @@ fn path_storage_stats(_path: &Path) -> Option<(u64, u64, u8)> {
 }
 
 fn check_storage_headroom(
-    data_dir: &Path,
+    _data_dir: &Path,
     dir: &Path,
     incoming_bytes: u64,
     existing_bytes: u64,
 ) -> Result<(), String> {
-    let Some((free, total, _used_pct)) = path_storage_stats(dir) else {
+    let Some((free, _total, _used_pct)) = path_storage_stats(dir) else {
         return Ok(());
     };
     let effective_free = free.saturating_add(existing_bytes);
@@ -2871,18 +2871,6 @@ fn check_storage_headroom(
             effective_free as f64 / (1024.0 * 1024.0),
             required as f64 / (1024.0 * 1024.0)
         ));
-    }
-    // Fail-safe: on U50 Pro without the /cache/delta.package wipe guard, never allow
-    // writes that could push /cache past 32% (below OEM firmware-ubi-mount.sh's 35% wipe cliff).
-    if total > 0 && !crate::u50_sys::is_u50_cache_wipe_protected(data_dir) {
-        let projected_free = effective_free.saturating_sub(incoming_bytes);
-        let projected_used = total.saturating_sub(projected_free);
-        let projected_pct = projected_used.saturating_mul(100) / total;
-        if projected_pct > 32 {
-            return Err(format!(
-                "已拦截写入：当前设备未启用 /cache 防清理保护，写入后分区占用将达 {projected_pct}%（超过 32% 安全上限，重启可能被系统清空 /cache），请先改用精简版规则库或释放空间"
-            ));
-        }
     }
     Ok(())
 }
