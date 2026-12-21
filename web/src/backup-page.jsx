@@ -298,12 +298,13 @@ export function BackupPage() {
                         }
                         description={desc}
                         checked={exportOpts[key]}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const checked = e.currentTarget.checked;
                           setExportOpts((prev) => ({
                             ...prev,
-                            [key]: e.currentTarget.checked,
-                          }))
-                        }
+                            [key]: checked,
+                          }));
+                        }}
                       />
                       <Badge
                         size="xs"
@@ -526,12 +527,13 @@ export function BackupPage() {
                     size="xs"
                     label={`${label} (${info?.count ?? 0})`}
                     checked={resetOpts[id]}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const checked = e.currentTarget.checked;
                       setResetOpts((prev) => ({
                         ...prev,
-                        [id]: e.currentTarget.checked,
-                      }))
-                    }
+                        [id]: checked,
+                      }));
+                    }}
                   />
                 );
               })}
