@@ -212,7 +212,7 @@ export function AdblockPage() {
         <Stack gap="md">
           <Panel
             title="DNS 广告过滤"
-            description="基于本机 dnsmasq 实现类 AdGuard Home 域名拦截与防绕过，不影响高通 IPA 硬件转发。"
+            description="支持类 AdGuard Home 规则语法的域名拦截与防绕过。"
             right={
               <Group gap="xs">
                 <RefreshButton resource={res} />
@@ -287,7 +287,7 @@ export function AdblockPage() {
                   ],
                   [
                     "防绕过防火墙",
-                    data.firewall_active ? "已生效（IPA 硬件转发保留）" : "未开启",
+                    data.firewall_active ? "已生效" : "未开启",
                   ],
                 ]}
               />
@@ -358,14 +358,14 @@ export function AdblockPage() {
           </Panel>
 
           <Panel
-            title="防下游绕过（Do* 全协议，不伤 IPA 硬件转发）"
-            description="仅匹配 53、853/784/8853/5443 专用加密 DNS 端口及公共 DNS 解析器 IP/网段的 443（TCP/UDP），普通 HTTPS 与 QUIC 流量全程保留硬件转发。"
+            title="防下游绕过"
+            description="拦截终端通过明文或加密 DNS 协议绕过本地过滤规则，不影响普通网页与流媒体访问。"
           >
             <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="md">
               <Switch
                 checked={interceptDns}
                 label="接管 IPv4 / IPv6 明文 DNS（53）"
-                description="强制 IPv4/IPv6 下游 53 端口查询走本机 dnsmasq，同时重写 radvd/dhcp6s 为本机 IPv6"
+                description="强制局域网设备的 IPv4/IPv6 53 端口查询经过本地 DNS 解析"
                 onChange={(e) => {
                   setInterceptDns(e.currentTarget.checked);
                   setDirty(true);
@@ -374,7 +374,7 @@ export function AdblockPage() {
               <Switch
                 checked={blockDot}
                 label="拦截 DoT / DoQ / DNSCrypt"
-                description="IPv4/IPv6 的 853（DoT/DoQ）、784/8853（DoQ）、5443（DNSCrypt）立即 REJECT，客户端无感回落"
+                description="拦截 853 / 784 / 8853 / 5443 端口的加密 DNS 连接，使终端自动回落至本地 DNS"
                 onChange={(e) => {
                   setBlockDot(e.currentTarget.checked);
                   setDirty(true);
@@ -383,7 +383,7 @@ export function AdblockPage() {
               <Switch
                 checked={blockDoh}
                 label="拦截 DoH / DoH3 / ODoH / DDR"
-                description="屏蔽 DDR（_dns.resolver.arpa）、Canary、常见 DoH/ODoH 域名，并用 ipset 拦截其 IP:443 TCP+UDP"
+                description="屏蔽常见公共 DoH / ODoH 域名与解析器地址，防止浏览器或 App 绕过过滤"
                 onChange={(e) => {
                   setBlockDoh(e.currentTarget.checked);
                   setDirty(true);

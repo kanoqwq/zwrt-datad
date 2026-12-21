@@ -146,7 +146,9 @@ export function WifiPage() {
         setWatchUntil(0);
       }
     };
-    const timer = setInterval(() => void poll(), wlanUnknown ? 1200 : 2500);
+    const timer = setInterval(() => {
+      if (!document.hidden) void poll();
+    }, wlanUnknown ? 1200 : 2500);
     return () => {
       alive = false;
       clearInterval(timer);

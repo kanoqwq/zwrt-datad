@@ -1933,6 +1933,10 @@ impl Store {
         self.config.enabled
     }
 
+    pub fn is_routing_active(&self) -> bool {
+        self.routing_active
+    }
+
     fn save_config(&self) -> Result<(), String> {
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent)

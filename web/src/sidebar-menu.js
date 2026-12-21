@@ -5,6 +5,7 @@ export const DEFAULT_SIDEBAR_PINS = ["signal", "efs", "nv"];
 export const PINNABLE_PAGE_IDS = new Set([
   "wifi",
   "repeater",
+  "cat",
   "nfc",
   "clients",
   "cellular",

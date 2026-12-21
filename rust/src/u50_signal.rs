@@ -23,11 +23,26 @@ use std::{
 const WORKER_NAME: &str = "diag-worker";
 const STATUS_NAME: &str = "diag-status.json";
 const HEARTBEAT_NAME: &str = "diag-heartbeat";
+const VOLATILE_DIAG_DIR: &str = "/tmp/zwrt-diag";
 /// The worker writes once per second; anything older is stale.
 const STATUS_MAX_AGE: Duration = Duration::from_secs(5);
 /// Respawn backoff bounds after worker exits.
 const RESPAWN_MIN: Duration = Duration::from_secs(1);
 const RESPAWN_MAX: Duration = Duration::from_secs(60);
+
+/// Keep 1 Hz volatile heartbeat/status files in RAM tmpfs (`/tmp/zwrt-diag`)
+/// instead of wearing `/cache` UBIFS NAND flash (172,800 writes/day).
+fn runtime_volatile_dir(data_dir: &Path) -> PathBuf {
+    if data_dir.starts_with("/tmp") {
+        return data_dir.to_path_buf();
+    }
+    let tmp = Path::new(VOLATILE_DIAG_DIR);
+    if fs::create_dir_all(tmp).is_ok() {
+        tmp.to_path_buf()
+    } else {
+        data_dir.to_path_buf()
+    }
+}
 
 fn worker_blob() -> Option<&'static [u8]> {
     (option_env!("DATAD_DIAG_WORKER_EMBEDDED").unwrap_or("0") == "1")
@@ -73,8 +88,15 @@ pub fn configure(data_dir: &Path) {
     // OEM state collection can take tens of seconds (e.g. web-login contention).
     // Its cadence must not determine whether a healthy DIAG process survives.
     HEARTBEAT_STARTED.get_or_init(|| {
-        let heartbeat = data_dir.join(HEARTBEAT_NAME);
-        let stream_status = data_dir.join(STREAM_STATUS_NAME);
+        let vdir = runtime_volatile_dir(data_dir);
+        // Clean up legacy flash-backed volatile files if moving to tmpfs.
+        if vdir != data_dir {
+            let _ = fs::remove_file(data_dir.join(HEARTBEAT_NAME));
+            let _ = fs::remove_file(data_dir.join(STATUS_NAME));
+            let _ = fs::remove_file(data_dir.join(STREAM_STATUS_NAME));
+        }
+        let heartbeat = vdir.join(HEARTBEAT_NAME);
+        let stream_status = vdir.join(STREAM_STATUS_NAME);
         std::thread::spawn(move || {
             while !SHUTTING_DOWN.load(Ordering::Relaxed) {
                 touch_heartbeat(&heartbeat);
@@ -111,8 +133,9 @@ fn maintain_worker_blob(run: &mut Supervisor, blob: &[u8]) {
     if run.child.is_none() && materialize_worker(&worker, blob).is_err() {
         return;
     }
-    let status = run.data_dir.join(STATUS_NAME);
-    let heartbeat = run.data_dir.join(HEARTBEAT_NAME);
+    let vdir = runtime_volatile_dir(&run.data_dir);
+    let status = vdir.join(STATUS_NAME);
+    let heartbeat = vdir.join(HEARTBEAT_NAME);
     ensure_running(run, &worker, &status, &heartbeat);
 }
 
@@ -145,10 +168,13 @@ fn worker_block() -> Value {
         return Value::Object(out);
     };
     let worker_path = run.data_dir.join(WORKER_NAME);
-    let status_path = run.data_dir.join(STATUS_NAME);
-    let heartbeat_path = run.data_dir.join(HEARTBEAT_NAME);
+    let vdir = runtime_volatile_dir(&run.data_dir);
+    let status_path = vdir.join(STATUS_NAME);
+    let heartbeat_path = vdir.join(HEARTBEAT_NAME);
 
-    if let Err(reason) = materialize_worker(&worker_path, blob) {
+    if run.child.is_none()
+        && let Err(reason) = materialize_worker(&worker_path, blob)
+    {
         out.insert("available".into(), json!(false));
         out.insert("reason".into(), json!(reason));
         return Value::Object(out);
@@ -398,10 +424,11 @@ fn stream_paths(run: &Supervisor) -> Result<(PathBuf, PathBuf, PathBuf), &'stati
     if streamer_blob().is_none() {
         return Err("worker_not_built");
     }
+    let vdir = runtime_volatile_dir(&run.data_dir);
     Ok((
         run.data_dir.join(STREAMER_NAME),
-        run.data_dir.join(STREAM_STATUS_NAME),
-        run.data_dir.join(HEARTBEAT_NAME),
+        vdir.join(STREAM_STATUS_NAME),
+        vdir.join(HEARTBEAT_NAME),
     ))
 }
 

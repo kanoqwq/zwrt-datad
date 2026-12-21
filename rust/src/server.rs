@@ -63,6 +63,8 @@ pub(crate) struct Inner {
     powerbank: Mutex<crate::u50_powerbank::Store>,
     ui_theme: Mutex<crate::ui_theme::Store>,
     wifi_repeater: Arc<std::sync::Mutex<crate::wifi_repeater::Store>>,
+    cat_keeper: Arc<std::sync::Mutex<crate::cat_keeper::Store>>,
+    cat_download: Arc<std::sync::Mutex<crate::cat_keeper::DownloadState>>,
     token: Option<String>,
     sessions: Mutex<Sessions>,
     device_session: Mutex<Option<DeviceSession>>,
@@ -562,6 +564,12 @@ impl App {
                 wifi_repeater: Arc::new(std::sync::Mutex::new(
                     crate::wifi_repeater::Store::load(&data_dir),
                 )),
+                cat_keeper: Arc::new(std::sync::Mutex::new(
+                    crate::cat_keeper::Store::load(&data_dir),
+                )),
+                cat_download: Arc::new(std::sync::Mutex::new(
+                    crate::cat_keeper::DownloadState::default(),
+                )),
                 hosts: Mutex::new(crate::hosts::Manager::new(&data_dir)),
                 ttl: Mutex::new(crate::ttl::TtlStore::load(&data_dir)),
                 cpu_tune: Mutex::new(crate::cpu_tune::CpuTuneStore::load(&data_dir)),
@@ -625,8 +633,31 @@ impl App {
                 }
             });
         }
+        {
+            let cat = app.inner.cat_keeper.clone();
+            tokio::spawn(async move {
+                let restore = tokio::task::spawn_blocking(move || {
+                    let mut guard = cat.lock().ok()?;
+                    guard.apply_on_boot();
+                    if guard.running_pid().is_some() {
+                        let (url, secret) = guard.controller_endpoint();
+                        let groups = guard.selected_groups();
+                        Some((url, secret, groups))
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some((url, secret, groups)) = restore {
+                    crate::cat_keeper::restore_selected_groups(&url, &secret, &groups).await;
+                }
+            });
+        }
         app.spawn_adblock_reconcile();
         app.spawn_wifi_repeater_reconcile();
+        app.spawn_cat_keeper_reconcile();
         app.spawn_sampler();
         app.spawn_battery_history();
         app.spawn_ota();
@@ -706,7 +737,18 @@ impl App {
         let rep = self.inner.wifi_repeater.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(8)).await;
+                let (enabled, steady) = rep
+                    .lock()
+                    .map(|g| (g.is_enabled(), g.is_routing_active()))
+                    .unwrap_or((false, false));
+                let delay = if !enabled {
+                    Duration::from_secs(15)
+                } else if steady {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(6)
+                };
+                tokio::time::sleep(delay).await;
                 let enabled = rep.lock().map(|g| g.is_enabled()).unwrap_or(false);
                 if !enabled {
                     continue;
@@ -721,10 +763,48 @@ impl App {
             }
         });
     }
+    fn spawn_cat_keeper_reconcile(&self) {
+        let cat = self.inner.cat_keeper.clone();
+        tokio::spawn(async move {
+            loop {
+                let (enabled, steady) = cat
+                    .lock()
+                    .map(|mut g| (g.is_enabled(), g.running_pid().is_some()))
+                    .unwrap_or((false, false));
+                let delay = if !enabled || steady {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_secs(8)
+                };
+                tokio::time::sleep(delay).await;
+                let enabled = cat.lock().map(|g| g.is_enabled()).unwrap_or(false);
+                if !enabled {
+                    continue;
+                }
+                let cat_bg = cat.clone();
+                let restore = tokio::task::spawn_blocking(move || {
+                    let mut guard = cat_bg.lock().ok()?;
+                    if guard.reconcile() {
+                        let (url, secret) = guard.controller_endpoint();
+                        let groups = guard.selected_groups();
+                        Some((url, secret, groups))
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some((url, secret, groups)) = restore {
+                    crate::cat_keeper::restore_selected_groups(&url, &secret, &groups).await;
+                }
+            }
+        });
+    }
     fn spawn_battery_history(&self) {
         let app = self.clone();
         tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(Duration::from_secs(15));
+            let mut ticks = tokio::time::interval(Duration::from_secs(30));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticks.tick().await; // initial sample already recorded in App::new
             loop {
@@ -1200,6 +1280,70 @@ impl App {
                 "/wifi-repeater/saved/delete",
                 post(wifi_repeater_saved_delete_post).layer(RequestBodyLimitLayer::new(1024)),
             )
+            .route("/cat", get(cat_status_get))
+            .route(
+                "/cat/config",
+                post(cat_config_post).layer(RequestBodyLimitLayer::new(16 * 1024)),
+            )
+            .route(
+                "/cat/restart",
+                post(cat_restart_post).layer(RequestBodyLimitLayer::new(512)),
+            )
+            .route(
+                "/cat/core/fetch",
+                post(cat_core_fetch_post).layer(RequestBodyLimitLayer::new(4096)),
+            )
+            .route(
+                "/cat/core/install-preset",
+                post(cat_core_install_preset_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route(
+                "/cat/core/preset-url",
+                post(cat_core_preset_url_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route(
+                "/cat/core/remove",
+                post(cat_core_remove_post).layer(RequestBodyLimitLayer::new(512)),
+            )
+            .route(
+                "/cat/subscription/fetch",
+                post(cat_subscription_fetch_post).layer(RequestBodyLimitLayer::new(4096)),
+            )
+            .route("/cat/yaml", get(cat_yaml_get))
+            .route(
+                "/cat/data/fetch",
+                post(cat_data_fetch_post).layer(RequestBodyLimitLayer::new(4096)),
+            )
+            .route(
+                "/cat/data/install-preset",
+                post(cat_data_install_preset_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route(
+                "/cat/data/preset-url",
+                post(cat_data_preset_url_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route(
+                "/cat/data/install-lite-pack",
+                post(cat_data_install_lite_pack_post).layer(RequestBodyLimitLayer::new(512)),
+            )
+            .route(
+                "/cat/data/delete",
+                post(cat_data_delete_post).layer(RequestBodyLimitLayer::new(1024)),
+            )
+            .route("/cat/proxies", get(cat_proxies_get))
+            .route(
+                "/cat/proxies/select",
+                post(cat_proxies_select_post).layer(RequestBodyLimitLayer::new(2048)),
+            )
+            .route(
+                "/cat/proxies/delay",
+                post(cat_proxies_delay_post).layer(RequestBodyLimitLayer::new(2048)),
+            )
+            .route(
+                "/cat/mode",
+                post(cat_mode_post).layer(RequestBodyLimitLayer::new(512)),
+            )
+            .route("/cat/logs", get(cat_logs_get))
             .route(
                 "/tasks",
                 get(tasks_get)
@@ -1296,6 +1440,21 @@ impl App {
                 .layer(middleware::from_fn_with_state(self.clone(), authenticate));
         }
         router = router.merge(wallpaper_router);
+        let mut cat_upload_router = Router::new()
+            .route("/cat/core/upload", post(cat_core_upload_post))
+            .route("/cat/yaml/upload", post(cat_yaml_upload_post))
+            .route("/cat/data/upload/{name}", post(cat_data_upload_post))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                crate::cat_keeper::MAX_CORE_UPLOAD_BYTES,
+            ))
+            .layer(RequestBodyLimitLayer::new(
+                crate::cat_keeper::MAX_CORE_UPLOAD_BYTES,
+            ));
+        if require_auth {
+            cat_upload_router = cat_upload_router
+                .layer(middleware::from_fn_with_state(self.clone(), authenticate));
+        }
+        router = router.merge(cat_upload_router);
         // Only the fixed public application shell is outside API authentication.
         // Data, modem operations and long-lived streams retain their existing guards.
         #[cfg(feature = "web-ui")]
@@ -1962,6 +2121,11 @@ fn capability_controls() -> Vec<&'static str> {
             "wifi_repeater.scan",
             "wifi_repeater.set",
             "wifi_repeater.disconnect",
+            "cat.status",
+            "cat.set",
+            "cat.mode",
+            "cat.proxies",
+            "cat.select",
         ]);
         if crate::charge_control::is_available() {
             controls.extend_from_slice(&[
@@ -1983,6 +2147,11 @@ fn capability_controls() -> Vec<&'static str> {
         "wifi_repeater.scan",
         "wifi_repeater.set",
         "wifi_repeater.disconnect",
+        "cat.status",
+        "cat.set",
+        "cat.mode",
+        "cat.proxies",
+        "cat.select",
         "device.login_info",
         "device.login",
         "device.logout",
@@ -2643,6 +2812,286 @@ async fn control(
             Err(err) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"ok":false,"action":action,"error":{"code":"repeater_failed","message":err}})),
+            )
+                .into_response(),
+        };
+    }
+    if action == "cat.status" {
+        let cat = app.inner.cat_keeper.clone();
+        let view = tokio::task::spawn_blocking(move || {
+            cat.lock().map(|mut g| g.status_json()).unwrap_or_else(|_| json!({}))
+        })
+        .await
+        .unwrap_or_else(|_| json!({}));
+        return control_ok(action, view);
+    }
+    if action == "cat.set" {
+        let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+        let input: crate::cat_keeper::UpdateInput = match serde_json::from_value(params) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"invalid_params","message":e.to_string()}})),
+                )
+                    .into_response();
+            }
+        };
+        let cat = app.inner.cat_keeper.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+            let was_running = g.running_pid().is_some();
+            let view = g.update_config(input)?;
+            let restore = if g.running_pid().is_some() && !was_running {
+                let (u, s) = g.controller_endpoint();
+                Some((u, s, g.selected_groups()))
+            } else {
+                None
+            };
+            Ok::<(Value, Option<(String, String, std::collections::BTreeMap<String, String>)>), String>((view, restore))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("cat task failed: {e}")));
+        return match res {
+            Ok((view, restore)) => {
+                if let Some((u, s, groups)) = restore {
+                    tokio::spawn(async move {
+                        crate::cat_keeper::restore_selected_groups(&u, &s, &groups).await;
+                    });
+                }
+                control_ok(action, view)
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"action":action,"error":{"code":"cat_failed","message":err}})),
+            )
+                .into_response(),
+        };
+    }
+    if action == "cat.mode" {
+        let mode = body
+            .get("params")
+            .and_then(|p| p.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let endpoint = {
+            let Ok(mut g) = app.inner.cat_keeper.lock() else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_failed","message":"cat lock poisoned"}})),
+                )
+                    .into_response();
+            };
+            if let Err(err) = g.set_rule_mode(&mode) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_failed","message":err}})),
+                )
+                    .into_response();
+            }
+            if g.running_pid().is_some() {
+                Some(g.controller_endpoint())
+            } else {
+                None
+            }
+        };
+        if let Some((base, secret)) = endpoint {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build()
+            {
+                let req_body = serde_json::to_vec(&json!({ "mode": mode })).unwrap_or_default();
+                let _ = client
+                    .patch(format!("{base}/configs"))
+                    .bearer_auth(&secret)
+                    .header("Content-Type", "application/json")
+                    .body(req_body)
+                    .send()
+                    .await;
+            }
+        }
+        let cat = app.inner.cat_keeper.clone();
+        let view = tokio::task::spawn_blocking(move || {
+            cat.lock()
+                .map(|mut g| g.status_json())
+                .unwrap_or_else(|_| json!({}))
+        })
+        .await
+        .unwrap_or_else(|_| json!({}));
+        return control_ok(action, view);
+    }
+    if action == "cat.proxies" {
+        let (endpoint, rule_mode) = {
+            let Ok(mut g) = app.inner.cat_keeper.lock() else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_failed","message":"cat lock poisoned"}})),
+                )
+                    .into_response();
+            };
+            if g.running_pid().is_none() {
+                return control_ok(action, json!({ "running": false, "groups": [] }));
+            }
+            (g.controller_endpoint(), g.rule_mode())
+        };
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_controller_failed","message":e.to_string()}})),
+                )
+                    .into_response();
+            }
+        };
+        let resp = client
+            .get(format!("{}/proxies", endpoint.0))
+            .bearer_auth(&endpoint.1)
+            .send()
+            .await;
+        let raw_json: Value = match resp {
+            Ok(r) if r.status().is_success() => match r.bytes().await {
+                Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|_| json!({})),
+                Err(_) => json!({}),
+            },
+            _ => {
+                return control_ok(action, json!({ "running": true, "groups": [] }));
+            }
+        };
+        let proxies_map = raw_json
+            .get("proxies")
+            .and_then(Value::as_object);
+        let mut groups: Vec<(u8, String, Value)> = Vec::new();
+        if let Some(map) = proxies_map {
+            for (gname, info) in map {
+                let gtype = info.get("type").and_then(Value::as_str).unwrap_or("");
+                if !matches!(gtype, "Selector" | "URLTest" | "Fallback" | "LoadBalance") {
+                    continue;
+                }
+                let Some(all) = info.get("all").and_then(Value::as_array) else {
+                    continue;
+                };
+                if all.is_empty() {
+                    continue;
+                }
+                let now = info.get("now").and_then(Value::as_str).unwrap_or("");
+                let selectable = gtype == "Selector";
+                let mut nodes: Vec<Value> = Vec::new();
+                for n in all.iter().take(64) {
+                    let Some(nname) = n.as_str() else { continue };
+                    let delay = map
+                        .get(nname)
+                        .and_then(|ni| ni.get("history"))
+                        .and_then(Value::as_array)
+                        .and_then(|h| h.last())
+                        .and_then(|entry| entry.get("delay"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    nodes.push(json!({ "name": nname, "delay": delay }));
+                }
+                let rank: u8 = if gname == "GLOBAL" {
+                    if rule_mode == "global" { 0 } else { 3 }
+                } else if selectable {
+                    1
+                } else {
+                    2
+                };
+                groups.push((
+                    rank,
+                    gname.clone(),
+                    json!({
+                        "name": gname,
+                        "type": gtype,
+                        "now": now,
+                        "selectable": selectable,
+                        "nodes": nodes,
+                    }),
+                ));
+            }
+        }
+        groups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let compact: Vec<Value> = groups.into_iter().take(24).map(|(_, _, v)| v).collect();
+        return control_ok(action, json!({ "running": true, "groups": compact }));
+    }
+    if action == "cat.select" {
+        let params = body.get("params").and_then(Value::as_object);
+        let group = params
+            .and_then(|p| p.get("group"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let name = params
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if group.is_empty() || name.is_empty() {
+            return invalid_parameter(action, "group and name are required");
+        }
+        let endpoint = {
+            let Ok(mut g) = app.inner.cat_keeper.lock() else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_failed","message":"cat lock poisoned"}})),
+                )
+                    .into_response();
+            };
+            if g.running_pid().is_none() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_not_running","message":"养猫核心尚未运行"}})),
+                )
+                    .into_response();
+            }
+            g.controller_endpoint()
+        };
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_controller_failed","message":e.to_string()}})),
+                )
+                    .into_response();
+            }
+        };
+        let enc_group = crate::cat_keeper::percent_encode_path_segment(&group);
+        let req_body = serde_json::to_vec(&json!({ "name": name })).unwrap_or_default();
+        let resp = client
+            .put(format!("{}/proxies/{enc_group}", endpoint.0))
+            .bearer_auth(&endpoint.1)
+            .header("Content-Type", "application/json")
+            .body(req_body)
+            .send()
+            .await;
+        return match resp {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(mut g) = app.inner.cat_keeper.lock() {
+                    let _ = g.remember_group_selection(&group, &name);
+                }
+                control_ok(action, json!({ "group": group, "name": name }))
+            }
+            Ok(r) => {
+                let err_text = r.text().await.unwrap_or_default();
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok":false,"action":action,"error":{"code":"cat_select_failed","message": if err_text.is_empty() { "切换节点失败".to_owned() } else { err_text }}})),
+                )
+                    .into_response()
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok":false,"action":action,"error":{"code":"cat_controller_failed","message":e.to_string()}})),
             )
                 .into_response(),
         };
@@ -3936,6 +4385,996 @@ async fn wifi_repeater_saved_delete_post(
     }
 }
 
+#[derive(Deserialize)]
+struct CatFetchUrlInput {
+    url: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatPresetInstallInput {
+    preset_id: String,
+    #[serde(default)]
+    mirror: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatLitePackInput {
+    #[serde(default)]
+    mirror: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatDataDeleteInput {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct CatProxySelectInput {
+    group: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct CatProxyDelayInput {
+    name: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CatModeInput {
+    mode: String,
+}
+
+async fn cat_status_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let dl = crate::cat_keeper::DownloadState::snapshot(&app.inner.cat_download);
+    let mut view = tokio::task::spawn_blocking(move || {
+        cat.lock()
+            .map(|mut g| g.status_json())
+            .unwrap_or_else(|_| json!({}))
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("download".into(), json!(dl));
+    }
+    task_app_reply(StatusCode::OK, view)
+}
+
+async fn cat_config_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<crate::cat_keeper::UpdateInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        let prev_pid = g.running_pid();
+        let view = g.update_config(input)?;
+        let new_pid = g.running_pid();
+        let restore = if new_pid.is_some() && new_pid != prev_pid {
+            let (u, s) = g.controller_endpoint();
+            Some((u, s, g.selected_groups()))
+        } else {
+            None
+        };
+        Ok::<_, String>((view, restore))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("cat update failed: {e}")));
+    match res {
+        Ok((mut view, restore)) => {
+            if let Some((u, s, groups)) = restore {
+                tokio::spawn(async move {
+                    crate::cat_keeper::restore_selected_groups(&u, &s, &groups).await;
+                });
+            }
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_restart_post(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        let view = g.restart_core_and_firewall()?;
+        let restore = if g.running_pid().is_some() {
+            let (u, s) = g.controller_endpoint();
+            Some((u, s, g.selected_groups()))
+        } else {
+            None
+        };
+        Ok::<_, String>((view, restore))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("cat restart failed: {e}")));
+    match res {
+        Ok((mut view, restore)) => {
+            if let Some((u, s, groups)) = restore {
+                tokio::spawn(async move {
+                    crate::cat_keeper::restore_selected_groups(&u, &s, &groups).await;
+                });
+            }
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_core_upload_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let data = bytes.to_vec();
+    let res = tokio::task::spawn_blocking(move || {
+        // Prepare (unpack + validate + optional gzip) BEFORE locking cat_keeper!
+        let prepared = crate::cat_keeper::prepare_core_from_bytes(&data)?;
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        g.install_prepared_core(&prepared)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("核心安装失败: {e}")));
+    match res {
+        Ok(view) => task_app_reply(StatusCode::OK, view),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_core_upload_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_core_fetch_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatFetchUrlInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let url = match crate::cat_keeper::validate_http_url(&input.url) {
+        Ok(u) if !u.is_empty() => u,
+        Ok(_) => {
+            return task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_core_fetch_failed", "message": "下载地址不能为空"}),
+            );
+        }
+        Err(err) => {
+            return task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_core_fetch_failed", "message": err}),
+            );
+        }
+    };
+    let dl = app.inner.cat_download.clone();
+    let started = match crate::cat_keeper::DownloadState::start(
+        &dl,
+        "core",
+        "自定义链接核心",
+        "downloading",
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            return task_app_reply(
+                StatusCode::CONFLICT,
+                json!({"error": "cat_download_busy", "message": err}),
+            );
+        }
+    };
+    let cat = app.inner.cat_keeper.clone();
+    let ua = input.user_agent.clone();
+    tokio::spawn(async move {
+        let tmp = PathBuf::from(format!("/tmp/zwrt-cat-dl-{}", rand::random::<u32>()));
+        let dl_res = crate::cat_keeper::download_to_file_with_progress(
+            &url,
+            &tmp,
+            crate::cat_keeper::MAX_CORE_UPLOAD_BYTES,
+            ua.as_deref(),
+            Some(&dl),
+        )
+        .await;
+        if let Err(err) = dl_res {
+            let _ = std::fs::remove_file(&tmp);
+            crate::cat_keeper::DownloadState::finish_err(&dl, err);
+            return;
+        }
+        crate::cat_keeper::DownloadState::set_stage(&dl, "installing");
+        let tmp_clone = tmp.clone();
+        let inst = tokio::task::spawn_blocking(move || {
+            let prepared = crate::cat_keeper::prepare_core_from_file(&tmp_clone)?;
+            let _ = std::fs::remove_file(&tmp_clone);
+            let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+            g.install_prepared_core(&prepared).map(|_| ())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("安装任务异常: {e}")));
+        let _ = std::fs::remove_file(&tmp);
+        match inst {
+            Ok(()) => crate::cat_keeper::DownloadState::finish_ok(&dl),
+            Err(err) => crate::cat_keeper::DownloadState::finish_err(&dl, err),
+        }
+    });
+    task_app_reply(
+        StatusCode::ACCEPTED,
+        json!({ "ok": true, "started": true, "download": started }),
+    )
+}
+
+async fn cat_core_remove_post(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        g.remove_core()
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("删除核心失败: {e}")));
+    match res {
+        Ok(view) => task_app_reply(StatusCode::OK, view),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_core_preset_url_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatPresetInstallInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mirror = input.mirror.as_deref().unwrap_or("auto");
+    match crate::cat_keeper::resolve_core_preset_download_url(&input.preset_id, mirror).await {
+        Ok((url, filename)) => task_app_reply(
+            StatusCode::OK,
+            json!({ "ok": true, "url": url, "filename": filename }),
+        ),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_preset_url_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_data_preset_url_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatPresetInstallInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mirror = input.mirror.as_deref().unwrap_or("auto");
+    match crate::cat_keeper::resolve_data_preset_download_url(&input.preset_id, mirror) {
+        Ok((url, filename)) => task_app_reply(
+            StatusCode::OK,
+            json!({ "ok": true, "url": url, "filename": filename }),
+        ),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_preset_url_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_core_install_preset_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatPresetInstallInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let label = match input.preset_id.as_str() {
+        "stable_armv7" => "标准核心 ARMv7",
+        "alpha_armv7" => "预览核心 ARMv7",
+        _ => {
+            return task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_core_preset_failed", "message": "未知的预置核心编号"}),
+            );
+        }
+    };
+    let dl = app.inner.cat_download.clone();
+    let started = match crate::cat_keeper::DownloadState::start(&dl, "core", label, "resolving") {
+        Ok(s) => s,
+        Err(err) => {
+            return task_app_reply(
+                StatusCode::CONFLICT,
+                json!({"error": "cat_download_busy", "message": err}),
+            );
+        }
+    };
+    let cat = app.inner.cat_keeper.clone();
+    let preset_id = input.preset_id.clone();
+    let mirror = input.mirror.unwrap_or_else(|| "auto".to_owned());
+    tokio::spawn(async move {
+        let tmp = PathBuf::from(format!("/tmp/zwrt-cat-dl-{}", rand::random::<u32>()));
+        let dl_res = crate::cat_keeper::download_core_preset_to_file(
+            &preset_id,
+            &mirror,
+            &tmp,
+            Some(&dl),
+        )
+        .await;
+        if let Err(err) = dl_res {
+            let _ = std::fs::remove_file(&tmp);
+            crate::cat_keeper::DownloadState::finish_err(&dl, err);
+            return;
+        }
+        crate::cat_keeper::DownloadState::set_stage(&dl, "installing");
+        let tmp_clone = tmp.clone();
+        let inst = tokio::task::spawn_blocking(move || {
+            let prepared = crate::cat_keeper::prepare_core_from_file(&tmp_clone)?;
+            let _ = std::fs::remove_file(&tmp_clone);
+            let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+            g.install_prepared_core(&prepared).map(|_| ())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("安装预置核心异常: {e}")));
+        let _ = std::fs::remove_file(&tmp);
+        match inst {
+            Ok(()) => crate::cat_keeper::DownloadState::finish_ok(&dl),
+            Err(err) => crate::cat_keeper::DownloadState::finish_err(&dl, err),
+        }
+    });
+    task_app_reply(
+        StatusCode::ACCEPTED,
+        json!({ "ok": true, "started": true, "download": started }),
+    )
+}
+
+async fn cat_data_install_preset_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatPresetInstallInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some((save_name, _)) = crate::cat_keeper::data_preset_spec(&input.preset_id) else {
+        return task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_data_preset_failed", "message": "未知的规则数据库预置项"}),
+        );
+    };
+    let dl = app.inner.cat_download.clone();
+    let started = match crate::cat_keeper::DownloadState::start(
+        &dl,
+        "data",
+        save_name,
+        "downloading",
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            return task_app_reply(
+                StatusCode::CONFLICT,
+                json!({"error": "cat_download_busy", "message": err}),
+            );
+        }
+    };
+    let cat = app.inner.cat_keeper.clone();
+    let preset_id = input.preset_id.clone();
+    let mirror = input.mirror.unwrap_or_else(|| "auto".to_owned());
+    tokio::spawn(async move {
+        let dl_res =
+            crate::cat_keeper::download_data_preset_with_progress(&preset_id, &mirror, Some(&dl))
+                .await;
+        let (name, bytes) = match dl_res {
+            Ok(v) => v,
+            Err(err) => {
+                crate::cat_keeper::DownloadState::finish_err(&dl, err);
+                return;
+            }
+        };
+        crate::cat_keeper::DownloadState::set_stage(&dl, "installing");
+        let saved = tokio::task::spawn_blocking(move || {
+            let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+            g.save_data_file(&name, &bytes).map(|_| ())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("保存规则数据库失败: {e}")));
+        match saved {
+            Ok(()) => crate::cat_keeper::DownloadState::finish_ok(&dl),
+            Err(err) => crate::cat_keeper::DownloadState::finish_err(&dl, err),
+        }
+    });
+    task_app_reply(
+        StatusCode::ACCEPTED,
+        json!({ "ok": true, "started": true, "download": started }),
+    )
+}
+
+async fn cat_data_install_lite_pack_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatLitePackInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let dl = app.inner.cat_download.clone();
+    let started = match crate::cat_keeper::DownloadState::start(
+        &dl,
+        "data",
+        "精简规则库三件套",
+        "downloading",
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            return task_app_reply(
+                StatusCode::CONFLICT,
+                json!({"error": "cat_download_busy", "message": err}),
+            );
+        }
+    };
+    let cat = app.inner.cat_keeper.clone();
+    let mirror = input.mirror.unwrap_or_else(|| "auto".to_owned());
+    tokio::spawn(async move {
+        let mut downloaded: Vec<(String, Vec<u8>)> = Vec::new();
+        for preset_id in crate::cat_keeper::LITE_PACK_PRESET_IDS {
+            match crate::cat_keeper::download_data_preset_with_progress(
+                preset_id,
+                &mirror,
+                Some(&dl),
+            )
+            .await
+            {
+                Ok(pair) => downloaded.push(pair),
+                Err(err) => {
+                    crate::cat_keeper::DownloadState::finish_err(&dl, err);
+                    return;
+                }
+            }
+        }
+        crate::cat_keeper::DownloadState::set_stage(&dl, "installing");
+        let saved = tokio::task::spawn_blocking(move || {
+            let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+            for (name, bytes) in downloaded {
+                g.save_data_file(&name, &bytes)?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("保存精简三件套失败: {e}")));
+        match saved {
+            Ok(()) => crate::cat_keeper::DownloadState::finish_ok(&dl),
+            Err(err) => crate::cat_keeper::DownloadState::finish_err(&dl, err),
+        }
+    });
+    task_app_reply(
+        StatusCode::ACCEPTED,
+        json!({ "ok": true, "started": true, "download": started }),
+    )
+}
+
+async fn cat_subscription_fetch_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatFetchUrlInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let bytes = match crate::cat_keeper::download_bounded(
+        &input.url,
+        crate::cat_keeper::MAX_YAML_BYTES,
+        input.user_agent.as_deref(),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return task_app_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "cat_sub_fetch_failed", "message": err}),
+            );
+        }
+    };
+    let cat = app.inner.cat_keeper.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        let view = g.save_user_yaml(&bytes, Some(input.url), input.name, input.user_agent)?;
+        let restore = if g.running_pid().is_some() {
+            let (u, s) = g.controller_endpoint();
+            Some((u, s, g.selected_groups()))
+        } else {
+            None
+        };
+        Ok::<_, String>((view, restore))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("保存订阅配置失败: {e}")));
+    match res {
+        Ok((view, restore)) => {
+            if let Some((u, s, groups)) = restore {
+                tokio::spawn(async move {
+                    crate::cat_keeper::restore_selected_groups(&u, &s, &groups).await;
+                });
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_sub_fetch_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_yaml_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let content = tokio::task::spawn_blocking(move || {
+        cat.lock()
+            .ok()
+            .and_then(|g| g.read_user_yaml())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    task_app_reply(StatusCode::OK, json!({ "content": content }))
+}
+
+async fn cat_yaml_upload_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let data = bytes.to_vec();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        let view = g.save_user_yaml(&data, None, None, None)?;
+        let restore = if g.running_pid().is_some() {
+            let (u, s) = g.controller_endpoint();
+            Some((u, s, g.selected_groups()))
+        } else {
+            None
+        };
+        Ok::<_, String>((view, restore))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("保存 YAML 失败: {e}")));
+    match res {
+        Ok((view, restore)) => {
+            if let Some((u, s, groups)) = restore {
+                tokio::spawn(async move {
+                    crate::cat_keeper::restore_selected_groups(&u, &s, &groups).await;
+                });
+            }
+            task_app_reply(StatusCode::OK, view)
+        }
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_yaml_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_data_upload_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let data = bytes.to_vec();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        g.save_data_file(&name, &data)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("上传数据文件失败: {e}")));
+    match res {
+        Ok(view) => task_app_reply(StatusCode::OK, view),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_data_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_data_fetch_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatFetchUrlInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let name = match input.name.as_deref() {
+        Some(n) => match crate::cat_keeper::validate_data_filename(n) {
+            Ok(v) => v,
+            Err(err) => {
+                return task_app_reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "cat_data_failed", "message": err}),
+                );
+            }
+        },
+        None => {
+            return task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_data_failed", "message": "请指定数据文件名（如 Country.mmdb / geoip.dat）"}),
+            );
+        }
+    };
+    let bytes = match crate::cat_keeper::download_bounded(
+        &input.url,
+        crate::cat_keeper::MAX_DATA_UPLOAD_BYTES,
+        input.user_agent.as_deref(),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return task_app_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "cat_data_failed", "message": err}),
+            );
+        }
+    };
+    let cat = app.inner.cat_keeper.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        g.save_data_file(&name, &bytes)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("保存数据文件失败: {e}")));
+    match res {
+        Ok(view) => task_app_reply(StatusCode::OK, view),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_data_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_data_delete_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatDataDeleteInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut g = cat.lock().map_err(|_| "cat lock poisoned".to_owned())?;
+        g.delete_data_file(&input.name)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("删除数据文件失败: {e}")));
+    match res {
+        Ok(view) => task_app_reply(StatusCode::OK, view),
+        Err(err) => task_app_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "cat_data_failed", "message": err}),
+        ),
+    }
+}
+
+async fn cat_proxies_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let endpoint = {
+        let Ok(mut g) = app.inner.cat_keeper.lock() else {
+            return task_app_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "cat_failed", "message": "锁异常"}),
+            );
+        };
+        if g.running_pid().is_none() {
+            return task_app_reply(StatusCode::OK, json!({"running": false, "proxies": {}}));
+        }
+        g.controller_endpoint()
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return task_app_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "cat_controller_failed", "message": e.to_string()}),
+            );
+        }
+    };
+    let resp = client
+        .get(format!("{}/proxies", endpoint.0))
+        .bearer_auth(&endpoint.1)
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => match r.bytes().await {
+            Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("running".into(), json!(true));
+                    }
+                    task_app_reply(StatusCode::OK, v)
+                }
+                Err(e) => task_app_reply(
+                    StatusCode::BAD_GATEWAY,
+                    json!({"error": "cat_controller_failed", "message": format!("解析节点列表失败: {e}")}),
+                ),
+            },
+            Err(e) => task_app_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "cat_controller_failed", "message": format!("读取节点列表失败: {e}")}),
+            ),
+        },
+        Ok(r) => task_app_reply(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "cat_controller_failed", "message": format!("核心控制接口返回 HTTP {}", r.status().as_u16())}),
+        ),
+        Err(e) => task_app_reply(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "cat_controller_failed", "message": format!("无法连接核心控制接口: {e}")}),
+        ),
+    }
+}
+
+async fn cat_proxies_select_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatProxySelectInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let endpoint = {
+        let Ok(mut g) = app.inner.cat_keeper.lock() else {
+            return task_app_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "cat_failed", "message": "锁异常"}),
+            );
+        };
+        if g.running_pid().is_none() {
+            return task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_not_running", "message": "养猫核心尚未运行"}),
+            );
+        }
+        g.controller_endpoint()
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return task_app_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "cat_controller_failed", "message": e.to_string()}),
+            );
+        }
+    };
+    let enc_group = crate::cat_keeper::percent_encode_path_segment(&input.group);
+    let body = serde_json::to_vec(&json!({ "name": input.name })).unwrap_or_default();
+    let resp = client
+        .put(format!("{}/proxies/{enc_group}", endpoint.0))
+        .bearer_auth(&endpoint.1)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(mut g) = app.inner.cat_keeper.lock() {
+                let _ = g.remember_group_selection(&input.group, &input.name);
+            }
+            task_app_reply(StatusCode::OK, json!({"ok": true, "group": input.group, "name": input.name}))
+        }
+        Ok(r) => {
+            let body = r.text().await.unwrap_or_default();
+            task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_select_failed", "message": if body.is_empty() { "切换节点失败".to_owned() } else { body }}),
+            )
+        }
+        Err(e) => task_app_reply(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "cat_controller_failed", "message": e.to_string()}),
+        ),
+    }
+}
+
+async fn cat_proxies_delay_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatProxyDelayInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let endpoint = {
+        let Ok(mut g) = app.inner.cat_keeper.lock() else {
+            return task_app_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "cat_failed", "message": "锁异常"}),
+            );
+        };
+        if g.running_pid().is_none() {
+            return task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_not_running", "message": "养猫核心尚未运行"}),
+            );
+        }
+        g.controller_endpoint()
+    };
+    let timeout = input.timeout.unwrap_or(5000).clamp(1000, 15000);
+    let test_url = input
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or("https://www.gstatic.com/generate_204");
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(timeout + 2000))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return task_app_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "cat_controller_failed", "message": e.to_string()}),
+            );
+        }
+    };
+    let enc_name = crate::cat_keeper::percent_encode_path_segment(&input.name);
+    let resp = client
+        .get(format!("{}/proxies/{enc_name}/delay", endpoint.0))
+        .query(&[("timeout", timeout.to_string()), ("url", test_url.to_owned())])
+        .bearer_auth(&endpoint.1)
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => match r.bytes().await {
+            Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+                Ok(v) => task_app_reply(StatusCode::OK, v),
+                Err(e) => task_app_reply(
+                    StatusCode::BAD_GATEWAY,
+                    json!({"error": "cat_delay_failed", "message": e.to_string()}),
+                ),
+            },
+            Err(e) => task_app_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "cat_delay_failed", "message": e.to_string()}),
+            ),
+        },
+        Ok(r) => {
+            let msg = r.text().await.unwrap_or_else(|_| "测速超时".to_owned());
+            task_app_reply(
+                StatusCode::OK,
+                json!({"delay": 0, "error": msg}),
+            )
+        }
+        Err(e) => task_app_reply(
+            StatusCode::OK,
+            json!({"delay": 0, "error": e.to_string()}),
+        ),
+    }
+}
+
+async fn cat_mode_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<CatModeInput>,
+) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let endpoint = {
+        let Ok(mut g) = app.inner.cat_keeper.lock() else {
+            return task_app_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "cat_failed", "message": "锁异常"}),
+            );
+        };
+        if let Err(err) = g.set_rule_mode(&input.mode) {
+            return task_app_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "cat_failed", "message": err}),
+            );
+        }
+        if g.running_pid().is_some() {
+            Some(g.controller_endpoint())
+        } else {
+            None
+        }
+    };
+    if let Some((base, secret)) = endpoint {
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+        {
+            let body = serde_json::to_vec(&json!({ "mode": input.mode })).unwrap_or_default();
+            let _ = client
+                .patch(format!("{base}/configs"))
+                .bearer_auth(&secret)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await;
+        }
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let view = tokio::task::spawn_blocking(move || {
+        cat.lock()
+            .map(|mut g| g.status_json())
+            .unwrap_or_else(|_| json!({}))
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+    task_app_reply(StatusCode::OK, view)
+}
+
+async fn cat_logs_get(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !webshell_auth(&app, &headers, false).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cat = app.inner.cat_keeper.clone();
+    let lines = tokio::task::spawn_blocking(move || {
+        cat.lock()
+            .map(|g| g.read_recent_logs(150))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    task_app_reply(StatusCode::OK, json!({ "lines": lines }))
+}
+
 async fn tasks_get(State(app): State<App>, headers: HeaderMap) -> Response {
     if !webshell_auth(&app, &headers, false).await {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -4492,8 +5931,8 @@ mod tests {
     #[test]
     fn capability_controls_match_complete_legacy_count() {
         let controls = capability_controls();
-        assert_eq!(controls.len(), 100);
-        assert_eq!(controls.iter().copied().collect::<HashSet<_>>().len(), 100);
+        assert_eq!(controls.len(), 105);
+        assert_eq!(controls.iter().copied().collect::<HashSet<_>>().len(), 105);
         for action in [
             "hosts.status",
             "hosts.save",
@@ -4504,6 +5943,11 @@ mod tests {
             "wifi_repeater.scan",
             "wifi_repeater.set",
             "wifi_repeater.disconnect",
+            "cat.status",
+            "cat.set",
+            "cat.mode",
+            "cat.proxies",
+            "cat.select",
         ] {
             assert!(controls.contains(&action));
         }

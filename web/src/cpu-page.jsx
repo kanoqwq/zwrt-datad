@@ -61,7 +61,7 @@ export function CpuPage() {
   // Live 2s polling for frequency and thermal sensors without overwriting user edits
   useEffect(() => {
     const timer = setInterval(() => {
-      if (op.busy) return;
+      if (op.busy || document.hidden) return;
       api
         .request("/cpu-tune")
         .then((fresh) => {

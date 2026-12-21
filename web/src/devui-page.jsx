@@ -630,7 +630,7 @@ export function DevuiPage() {
         >
           <Stack>
             <Text size="sm" c="dimmed">
-              选择任意图片后会在浏览器内自动居中裁切为 240×320，并热加载到真机屏幕与液态玻璃卡片背景（无需重启屏幕 UI）。
+              选择任意图片后会自动居中裁切为 240×320，并即时应用到设备屏幕与卡片背景。
             </Text>
             <input
               ref={fileRef}

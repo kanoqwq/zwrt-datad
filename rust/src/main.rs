@@ -2,6 +2,7 @@ mod activity;
 mod adblock;
 mod auth;
 mod battery_history;
+mod cat_keeper;
 mod charge_control;
 mod client_stats;
 mod cloud;

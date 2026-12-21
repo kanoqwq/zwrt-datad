@@ -73,6 +73,7 @@ import {
   ArrowRight,
   BatteryCharging,
   Cable,
+  Cat,
   ChartNoAxesCombined,
   Check,
   ChevronRight,
@@ -154,6 +155,7 @@ const loadBattery = () => import("./battery-page.jsx");
 const loadPowerbank = () => import("./powerbank-page.jsx");
 const loadAdblock = () => import("./adblock-page.jsx");
 const loadRepeater = () => import("./repeater-page.jsx");
+const loadCat = () => import("./cat-page.jsx");
 const loadTtl = () => import("./ttl-page.jsx");
 const loadCpu = () => import("./cpu-page.jsx");
 const loadNfc = () => import("./nfc-page.jsx");
@@ -168,6 +170,7 @@ const pagePrefetchers = {
   apn: loadApn,
   wifi: loadWifi,
   repeater: loadRepeater,
+  cat: loadCat,
   nfc: loadNfc,
   "modem-features": loadModemFeatures,
   clients: loadClients,
@@ -240,6 +243,7 @@ const BatteryPage = lazyExport(loadBattery, "BatteryPage");
 const PowerbankPage = lazyExport(loadPowerbank, "PowerbankPage");
 const AdblockPage = lazyExport(loadAdblock, "AdblockPage");
 const RepeaterPage = lazyExport(loadRepeater, "RepeaterPage");
+const CatPage = lazyExport(loadCat, "CatPage");
 const TtlPage = lazyExport(loadTtl, "TtlPage");
 const CpuPage = lazyExport(loadCpu, "CpuPage");
 const NfcPage = lazyExport(loadNfc, "NfcPage");
@@ -304,6 +308,7 @@ const pages = [
     ["apn", "APN 管理", Network],
     ["wifi", "热点设置", Wifi],
     ["repeater", "Wi-Fi 中继", Repeat],
+    ["cat", "养猫", Cat],
     ["nfc", "NFC 一碰连", Nfc],
     ["clients", "已连设备", Users],
     ["cellular", "蜂窝网络", Radio],
@@ -344,6 +349,7 @@ function PageContent({ page }) {
     apn: ApnPage,
     wifi: WifiPage,
     repeater: RepeaterPage,
+    cat: CatPage,
     nfc: NfcPage,
     clients: ClientsPage,
     signal: SignalPage,

@@ -72,7 +72,9 @@ export function OtaPage() {
   useEffect(() => {
     if (op.busy) return;
     const timer = setInterval(
-      () => void resource.refresh(),
+      () => {
+        if (!document.hidden) void resource.refresh();
+      },
       resource.data?.busy ? 2000 : 10000,
     );
     return () => clearInterval(timer);
@@ -308,7 +310,9 @@ export function OemPage() {
     [duration, setDuration] = useState("600");
   useEffect(() => {
     if (op.busy) return;
-    const timer = setInterval(() => void resource.refresh(), 2000);
+    const timer = setInterval(() => {
+      if (!document.hidden) void resource.refresh();
+    }, 2000);
     return () => clearInterval(timer);
   }, [op.busy]);
   async function apply(paused) {
@@ -786,7 +790,7 @@ export function ShellPage() {
           className="terminal-container"
           style={{
             height: "min(65vh,600px)",
-            padding: 12,
+            padding: 0,
             borderRadius: 10,
             overflow: "hidden",
           }}

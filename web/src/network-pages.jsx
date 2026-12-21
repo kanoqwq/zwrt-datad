@@ -405,7 +405,9 @@ export function CellLockPage() {
   }, [networkTarget]);
   useEffect(() => {
     if (paused || op.busy) return;
-    const timer = setInterval(() => void resource.refresh(), 5000);
+    const timer = setInterval(() => {
+      if (!document.hidden) void resource.refresh();
+    }, 5000);
     return () => clearInterval(timer);
   }, [paused, op.busy]);
   function fill(c) {
@@ -657,7 +659,9 @@ export function ParamsPage() {
     score = networkScore(cell);
   useEffect(() => {
     if (op.busy) return;
-    const timer = setInterval(() => void resource.refresh(), 5000);
+    const timer = setInterval(() => {
+      if (!document.hidden) void resource.refresh();
+    }, 5000);
     return () => clearInterval(timer);
   }, [op.busy]);
   useEffect(() => setScan(null), [cell?.pci, cell?.arfcn, state?.net?.type]);

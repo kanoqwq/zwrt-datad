@@ -24,6 +24,7 @@ import {
   Activity,
   ArrowRight,
   BatteryCharging,
+  Cat,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -90,6 +91,7 @@ export const SETTINGS_GROUPS = [
     [
       ["wifi", "热点设置", Wifi],
       ["repeater", "Wi-Fi 中继", Repeat],
+      ["cat", "养猫", Cat],
       ["nfc", "NFC 一碰连", Nfc],
       ["clients", "已连设备", Users],
       ["cellular", "蜂窝网络", Radio],

@@ -1406,6 +1406,37 @@ fn firewall_jump_present(cfg: &Config) -> bool {
     true
 }
 
+/// Compute the 1-based `nat PREROUTING` insertion index for `ZWRT_ADBLOCK_NAT`
+/// so it always sits immediately AFTER any leading `ZWRT_CAT_*` jump rules
+/// (preventing adblock DNS interception from stealing proxied clients' DNS away
+/// from the cat core on `:1053`).
+fn adblock_nat_insert_position(nat_prerouting_rules: &str) -> usize {
+    let mut pos = 1usize;
+    for line in nat_prerouting_rules.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("-A PREROUTING ") {
+            continue;
+        }
+        if trimmed.contains("-j ZWRT_CAT_") {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn nat_prerouting_insert_pos(ipt: &str) -> String {
+    let pos = Command::new(ipt)
+        .args(["-t", "nat", "-S", "PREROUTING"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| adblock_nat_insert_position(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(1);
+    pos.to_string()
+}
+
 /// Apply narrow anti-bypass firewall rules (never touches normal 80/443 IPA flows).
 fn apply_firewall(cfg: &Config) -> bool {
     cleanup_firewall();
@@ -1541,6 +1572,7 @@ fn apply_firewall(cfg: &Config) -> bool {
                     "53",
                 ],
             );
+            let nat_pos = nat_prerouting_insert_pos(ipt);
             if run_cmd(
                 ipt,
                 &[
@@ -1548,7 +1580,7 @@ fn apply_firewall(cfg: &Config) -> bool {
                     "nat",
                     "-I",
                     "PREROUTING",
-                    "1",
+                    &nat_pos,
                     "-i",
                     LAN_IFACE,
                     "-j",
@@ -2434,5 +2466,19 @@ plain.ad.io
             .into_iter().map(String::from).collect();
         assert_eq!(extract_conf_file_from_args(&args3).as_deref(), Some("/etc/dnsmasq.conf"));
         assert!(argv_has_conf_dir(&args3, "/tmp/dnsmasq.d"));
+    }
+
+    #[test]
+    fn adblock_nat_inserts_after_leading_cat_chains() {
+        let empty = "-P PREROUTING ACCEPT\n-A PREROUTING -j firewall_reserve_port\n";
+        assert_eq!(adblock_nat_insert_position(empty), 1);
+
+        let with_cat = "\
+-P PREROUTING ACCEPT
+-A PREROUTING -j ZWRT_CAT_DNS
+-A PREROUTING -j ZWRT_CAT_TCP
+-A PREROUTING -j firewall_reserve_port
+";
+        assert_eq!(adblock_nat_insert_position(with_cat), 3);
     }
 }
