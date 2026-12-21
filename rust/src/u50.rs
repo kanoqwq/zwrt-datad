@@ -1343,6 +1343,13 @@ async fn enrich(
             fields.insert("clients".into(), clients);
         }
     }
+    if let Some(radio) = u50_sys::hostapd_radio_status() {
+        let wlan = block(fields, "wlan");
+        wlan.insert("radio_state".into(), json!(radio.state));
+        if radio.state == "dfs" {
+            wlan.insert("dfs".into(), u50_sys::hostapd_dfs_json(&radio));
+        }
+    }
     fields.insert(
         "sample_interval_ms".into(),
         json!(u64::try_from(interval.as_millis()).unwrap_or(u64::MAX)),

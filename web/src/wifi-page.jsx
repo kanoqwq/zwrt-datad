@@ -5,6 +5,7 @@ import {
   Button,
   Group,
   PasswordInput,
+  Progress,
   Select,
   SimpleGrid,
   Stack,
@@ -12,7 +13,7 @@ import {
   Text,
   TextInput,
 } from "@mantine/core";
-import { Wifi } from "lucide-react";
+import { Radio, Wifi } from "lucide-react";
 import { integer } from "../datad-models.js";
 import { changed } from "../settings-models.js";
 import {
@@ -39,11 +40,110 @@ async function loadWifi(api) {
   ]);
   return { state, wifi, opts };
 }
+function useDfsCountdown(dfs) {
+  const active = Boolean(dfs?.active);
+  const rawLeft =
+    typeof dfs?.remaining_seconds === "number" && dfs.remaining_seconds >= 0
+      ? dfs.remaining_seconds
+      : typeof dfs?.cac_seconds === "number" && dfs.cac_seconds > 0
+        ? dfs.cac_seconds
+        : null;
+  const total =
+    typeof dfs?.cac_seconds === "number" && dfs.cac_seconds > 0
+      ? dfs.cac_seconds
+      : rawLeft;
+  const [left, setLeft] = useState(rawLeft);
+  useEffect(() => {
+    setLeft(active ? rawLeft : null);
+  }, [active, rawLeft]);
+  useEffect(() => {
+    if (!active || left == null || left <= 0) return;
+    const timer = setInterval(() => {
+      setLeft((v) => (v != null && v > 0 ? v - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [active, left != null && left > 0]);
+  return { active, left, total };
+}
+function DfsStatusAlert({ dfs, radioState }) {
+  const { active, left, total } = useDfsCountdown(dfs);
+  if (active) {
+    const pct =
+      total && left != null ? Math.min(100, Math.max(0, ((total - left) / total) * 100)) : 0;
+    return (
+      <Alert
+        color="orange"
+        variant="light"
+        icon={<Radio size={16} />}
+        title={
+          <Group gap="xs" wrap="wrap">
+            <span>5GHz DFS 雷达检测中</span>
+            {left != null && (
+              <Badge size="sm" color="orange" variant="filled">
+                剩余 {left} 秒
+              </Badge>
+            )}
+          </Group>
+        }
+      >
+        <Stack gap={6}>
+          <Text size="xs">
+            正在对 5GHz
+            {dfs?.channel ? ` 信道 ${dfs.channel}` : ""}
+            {dfs?.freq_mhz ? ` (${dfs.freq_mhz} MHz)` : ""}
+            进行法规雷达检测
+            {total ? `（总计 ${total} 秒）` : ""}
+            ，倒计时结束后 5GHz 热点将自动上线。
+          </Text>
+          {total > 0 && left != null && (
+            <Progress value={pct} color="orange" size="sm" radius="xl" animated />
+          )}
+        </Stack>
+      </Alert>
+    );
+  }
+  if (radioState === "starting") {
+    return (
+      <Alert color="blue" variant="light" icon={<Radio size={16} />} py="xs">
+        <Text size="xs">Wi-Fi 正在初始化无线信道，请稍候…</Text>
+      </Alert>
+    );
+  }
+  return null;
+}
 export function WifiPage() {
   const api = usePageApi(),
     { ask } = useServices(),
     op = useOperation(),
-    resource = useResource(() => loadWifi(api));
+    resource = useResource(() => loadWifi(api)),
+    [watchUntil, setWatchUntil] = useState(0);
+  const state = resource.data?.state,
+    wifi = resource.data?.wifi,
+    opts = resource.data?.opts;
+  const dfs = wifi?.dfs || state?.wlan?.dfs || null;
+  const radioState = wifi?.radio_state || state?.wlan?.radio_state || null;
+  const watchingDfs =
+    Boolean(dfs?.active) || radioState === "starting" || watchUntil > Date.now();
+  useEffect(() => {
+    if (!watchingDfs) return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const next = await loadWifi(api);
+        if (alive) resource.setData(next);
+      } catch {
+        // Wi-Fi may briefly restart during apply/DFS transition.
+      }
+      if (alive && watchUntil > 0 && Date.now() >= watchUntil) {
+        setWatchUntil(0);
+      }
+    };
+    const timer = setInterval(() => void poll(), 2500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [watchingDfs, watchUntil]);
   async function apply(action, params, verify) {
     if (
       !(await ask({
@@ -61,6 +161,13 @@ export function WifiPage() {
         await api.control(action, params);
         const next = await loadWifi(api);
         resource.setData(next);
+        if (
+          (action === "wifi.set_module" && params?.enabled === 1) ||
+          action === "wifi.set_dual_band" ||
+          action === "wifi.configure"
+        ) {
+          setWatchUntil(Date.now() + 15000);
+        }
         return verify(next);
       },
       {
@@ -72,9 +179,6 @@ export function WifiPage() {
       },
     );
   }
-  const state = resource.data?.state,
-    wifi = resource.data?.wifi,
-    opts = resource.data?.opts;
   const SLEEP_OPTIONS = [
     { value: "-1", label: "永不休眠" },
     { value: "300", label: "5 分钟" },
@@ -93,6 +197,7 @@ export function WifiPage() {
           right={<RefreshButton resource={resource} disabled={op.busy} />}
         >
           <Stack>
+            <DfsStatusAlert dfs={dfs} radioState={radioState} />
             <Switch
               label="Wi-Fi 总开关"
               checked={state?.wlan?.enabled === 1}
@@ -156,7 +261,10 @@ export function WifiPage() {
                 section={section}
                 current={wifi[section]}
                 moduleOn={state?.wlan?.enabled === 1}
-                refresh={resource.refresh}
+                refresh={() => {
+                  setWatchUntil(Date.now() + 15000);
+                  void resource.refresh();
+                }}
               />
             ) : (
               <Panel

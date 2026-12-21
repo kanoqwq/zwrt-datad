@@ -531,6 +531,165 @@ pub async fn clients() -> Option<Value> {
     Some(out)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostapdRadioStatus {
+    pub state: &'static str, // "dfs" | "starting" | "ready" | "off"
+    pub iface: String,
+    pub channel: Option<u32>,
+    pub freq_mhz: Option<u32>,
+    pub cac_seconds: Option<u32>,
+    pub remaining_seconds: Option<u32>,
+}
+
+fn hostapd_rank(state: &str) -> u8 {
+    match state {
+        "dfs" => 4,
+        "starting" => 3,
+        "ready" => 2,
+        "off" => 1,
+        _ => 0,
+    }
+}
+
+pub fn parse_hostapd_status(iface: &str, raw: &str) -> Option<HostapdRadioStatus> {
+    let mut state: Option<&'static str> = None;
+    let mut channel: Option<u32> = None;
+    let mut freq_mhz: Option<u32> = None;
+    let mut cac_seconds: Option<u32> = None;
+    let mut remaining_seconds: Option<u32> = None;
+    for line in raw.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        match k {
+            "state" => {
+                state = match v {
+                    "DFS" => Some("dfs"),
+                    "ENABLED" => Some("ready"),
+                    "DISABLED" => Some("off"),
+                    "UNINITIALIZED" | "COUNTRY_UPDATE" | "HT_SCAN" | "ACS" => Some("starting"),
+                    _ => None,
+                };
+            }
+            "channel" => channel = v.parse::<u32>().ok().filter(|&c| c > 0 && c <= 233),
+            "freq" => freq_mhz = v.parse::<u32>().ok().filter(|&f| (2400..=7200).contains(&f)),
+            "cac_time_seconds" => {
+                cac_seconds = v.parse::<u32>().ok().filter(|&s| s <= 1200);
+            }
+            "cac_time_left_seconds" => {
+                remaining_seconds = v.parse::<u32>().ok().filter(|&s| s <= 1200);
+            }
+            _ => {}
+        }
+    }
+    let mut st = state?;
+    if remaining_seconds.is_some_and(|s| s > 0) {
+        st = "dfs";
+    }
+    Some(HostapdRadioStatus {
+        state: st,
+        iface: iface.to_owned(),
+        channel,
+        freq_mhz,
+        cac_seconds,
+        remaining_seconds,
+    })
+}
+
+#[cfg(unix)]
+fn query_hostapd_socket(ctrl_dir: &str, iface: &str) -> Option<String> {
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+
+    let remote = format!("{ctrl_dir}/{iface}");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let local = format!("/tmp/.zwrt-datad-hpd-{}-{seq}", std::process::id());
+    let _ = fs::remove_file(&local);
+    let sock = UnixDatagram::bind(&local).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(80)));
+    let res = (|| {
+        sock.connect(&remote).ok()?;
+        sock.send(b"STATUS").ok()?;
+        let mut buf = [0u8; 4096];
+        let n = sock.recv(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    })();
+    let _ = fs::remove_file(&local);
+    res
+}
+
+/// Probe active hostapd control sockets for DFS CAC / startup progress.
+/// Uses the pure in-memory `STATUS` command (never `STA-FIRST`), so it completes
+/// in <1 ms without triggering QCA `wlan.ko` station-dump busy-waits.
+pub fn hostapd_radio_status() -> Option<HostapdRadioStatus> {
+    #[cfg(not(unix))]
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let mut best: Option<HostapdRadioStatus> = None;
+        for ctrl_dir in ["/var/run/hostapd", "/data/vendor/wifi/hostapd"] {
+            let Ok(entries) = fs::read_dir(ctrl_dir) else {
+                continue;
+            };
+            let mut checked = 0usize;
+            for entry in entries.flatten() {
+                if checked >= 8 {
+                    break;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !name.starts_with("wlan")
+                    || !name[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    || name.len() <= 4
+                {
+                    continue;
+                }
+                checked += 1;
+                let Some(raw) = query_hostapd_socket(ctrl_dir, &name) else {
+                    continue;
+                };
+                let Some(parsed) = parse_hostapd_status(&name, &raw) else {
+                    continue;
+                };
+                let replace = match &best {
+                    None => true,
+                    Some(cur) => {
+                        hostapd_rank(parsed.state) > hostapd_rank(cur.state)
+                            || (parsed.state == "dfs"
+                                && cur.state == "dfs"
+                                && parsed.remaining_seconds.unwrap_or(0)
+                                    > cur.remaining_seconds.unwrap_or(0))
+                    }
+                };
+                if replace {
+                    best = Some(parsed);
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        best
+    }
+}
+
+pub fn hostapd_dfs_json(status: &HostapdRadioStatus) -> Value {
+    json!({
+        "active": status.state == "dfs",
+        "state": status.state,
+        "iface": status.iface,
+        "channel": status.channel,
+        "freq_mhz": status.freq_mhz,
+        "cac_seconds": status.cac_seconds,
+        "remaining_seconds": status.remaining_seconds,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,5 +1075,37 @@ mod tests {
             "mdm 202607090026"
         );
         assert_eq!(os_release("PRETTY_NAME=\"X 1\"\nNAME=x\n"), "X 1");
+    }
+
+    #[test]
+    fn parses_hostapd_dfs_countdown_and_ready_states() {
+        let dfs_raw = "\
+state=DFS
+freq=5180
+channel=36
+cac_time_seconds=60
+cac_time_left_seconds=37
+";
+        let dfs = parse_hostapd_status("wlan0", dfs_raw).unwrap();
+        assert_eq!(dfs.state, "dfs");
+        assert_eq!(dfs.iface, "wlan0");
+        assert_eq!(dfs.channel, Some(36));
+        assert_eq!(dfs.freq_mhz, Some(5180));
+        assert_eq!(dfs.cac_seconds, Some(60));
+        assert_eq!(dfs.remaining_seconds, Some(37));
+
+        let ready_raw = "\
+state=ENABLED
+freq=5180
+channel=36
+cac_time_seconds=60
+cac_time_left_seconds=N/A
+";
+        let ready = parse_hostapd_status("wlan0", ready_raw).unwrap();
+        assert_eq!(ready.state, "ready");
+        assert_eq!(ready.remaining_seconds, None);
+
+        let starting = parse_hostapd_status("wlan0", "state=ACS\n").unwrap();
+        assert_eq!(starting.state, "starting");
     }
 }

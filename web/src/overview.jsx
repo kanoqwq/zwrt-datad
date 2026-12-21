@@ -763,6 +763,67 @@ function TrendPanel({ points }) {
   );
 }
 const sum = (a, b) => (a == null || b == null ? null : Number(a) + Number(b));
+function OverviewDfsAlert({ dfs, onOpenWifi }) {
+  const active = Boolean(dfs?.active);
+  const rawLeft =
+    typeof dfs?.remaining_seconds === "number" && dfs.remaining_seconds >= 0
+      ? dfs.remaining_seconds
+      : typeof dfs?.cac_seconds === "number" && dfs.cac_seconds > 0
+        ? dfs.cac_seconds
+        : null;
+  const total =
+    typeof dfs?.cac_seconds === "number" && dfs.cac_seconds > 0
+      ? dfs.cac_seconds
+      : rawLeft;
+  const [left, setLeft] = useState(rawLeft);
+  useEffect(() => {
+    setLeft(active ? rawLeft : null);
+  }, [active, rawLeft]);
+  useEffect(() => {
+    if (!active || left == null || left <= 0) return;
+    const timer = setInterval(() => {
+      setLeft((v) => (v != null && v > 0 ? v - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [active, left != null && left > 0]);
+  if (!active) return null;
+  const pct =
+    total && left != null ? Math.min(100, Math.max(0, ((total - left) / total) * 100)) : 0;
+  return (
+    <Alert
+      color="orange"
+      variant="light"
+      icon={<Radio size={16} />}
+      title={
+        <Group justify="space-between" align="center" gap="xs" wrap="wrap">
+          <Group gap="xs" wrap="wrap">
+            <span>5GHz 热点 DFS 雷达检测中</span>
+            {left != null && (
+              <Badge size="sm" color="orange" variant="filled">
+                剩余 {left} 秒
+              </Badge>
+            )}
+          </Group>
+          <Button size="compact-xs" variant="light" color="orange" onClick={onOpenWifi}>
+            热点设置
+          </Button>
+        </Group>
+      }
+    >
+      <Stack gap={6}>
+        <Text size="xs">
+          正在对 5GHz
+          {dfs?.channel ? ` 信道 ${dfs.channel}` : ""}
+          {dfs?.freq_mhz ? ` (${dfs.freq_mhz} MHz)` : ""}
+          执行法规雷达检测，倒计时结束后 5GHz 热点将自动上线。
+        </Text>
+        {total > 0 && left != null && (
+          <Progress value={pct} color="orange" size="sm" radius="xl" animated />
+        )}
+      </Stack>
+    </Alert>
+  );
+}
 export function OverviewPage() {
   const { api, connection, refreshTick, setOnline, navigate, observeSnapshot } =
       useServices(),
@@ -912,6 +973,7 @@ export function OverviewPage() {
   }
   return (
     <Stack gap={14} className="overview-page">
+      <OverviewDfsAlert dfs={state?.wlan?.dfs} onOpenWifi={() => navigate("wifi")} />
       {error && (
         <Alert color="orange" title="状态暂未更新">
           {error}。以下保留上次成功读取的状态。

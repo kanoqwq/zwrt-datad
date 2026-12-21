@@ -1233,6 +1233,12 @@ impl Ctl {
         if sections.is_empty() {
             return Err("OEM Wi-Fi configuration unavailable".into());
         }
+        if let Some(radio) = crate::u50_sys::hostapd_radio_status() {
+            sections.insert("radio_state".into(), json!(radio.state));
+            if radio.state == "dfs" {
+                sections.insert("dfs".into(), crate::u50_sys::hostapd_dfs_json(&radio));
+            }
+        }
         Ok(Value::Object(sections))
     }
 
