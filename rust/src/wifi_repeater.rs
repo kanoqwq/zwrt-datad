@@ -206,6 +206,14 @@ fn wpa_cli_bin() -> Option<String> {
     find_bin(&["/usr/sbin/wpa_cli", "/sbin/wpa_cli", "/usr/bin/wpa_cli"])
 }
 
+fn hostapd_cli_bin() -> Option<String> {
+    find_bin(&[
+        "/usr/sbin/hostapd_cli",
+        "/sbin/hostapd_cli",
+        "/usr/bin/hostapd_cli",
+    ])
+}
+
 fn udhcpc_bin() -> Option<String> {
     find_bin(&["/sbin/udhcpc", "/usr/sbin/udhcpc", "/bin/udhcpc"])
 }
@@ -599,7 +607,7 @@ pub fn render_wpa_conf(cfg: &Config) -> Result<String, String> {
     }
 
     let mut conf = format!(
-        "ctrl_interface={WPA_CTRL_DIR}\nupdate_config=0\nap_scan=1\nautoscan=exponential:5:60\n\nnetwork={{\n"
+        "ctrl_interface={WPA_CTRL_DIR}\nupdate_config=0\nap_scan=1\nautoscan=exponential:5:60\nsae_pwe=2\n\nnetwork={{\n"
     );
     // Hex-encoded SSID handles Chinese UTF-8, spaces, and quotes with zero ambiguity.
     conf.push_str(&format!("    ssid={}\n", hex_encode(cfg.ssid.as_bytes())));
@@ -613,7 +621,7 @@ pub fn render_wpa_conf(cfg: &Config) -> Result<String, String> {
         match sec {
             "wpa2" => {
                 conf.push_str("    key_mgmt=WPA-PSK\n");
-                conf.push_str("    ieee80211w=0\n");
+                conf.push_str("    ieee80211w=1\n");
             }
             "wpa3" => {
                 conf.push_str("    key_mgmt=SAE\n");
@@ -754,6 +762,108 @@ fn set_wlan_ssr_level(level: &str) {
 fn disable_sta_power_save() {
     if let Some(iw) = iw_bin() {
         run_cmd_ignore(&iw, &["dev", STA_IFACE, "set", "power_save", "off"]);
+    }
+}
+
+/// On Qualcomm QCA6390 (`qcacld-3.0`), a local 5GHz AP running at 160 MHz
+/// (ch 36–64, center 5250 MHz) or on a DFS radar channel (52–144) causes
+/// `if_mgr_validate_candidate` to reject STA associations on any other 5GHz
+/// channel (`Concurrency not allowed for this channel`).
+///
+/// Stepping that local AP down to a non-DFS 80 MHz channel via CSA
+/// (`hostapd_cli chan_switch`) unblocks STA association while preserving
+/// existing AP clients; once the STA connects, `qcacld-3.0` (`gWlanMccToSccSwitchMode=3`)
+/// automatically CSA-moves the local AP to match the upstream channel and
+/// bandwidth (including 160 MHz SCC when the upstream AP supports 160 MHz).
+pub fn plan_5g_ap_non_dfs_csa(status_raw: &str) -> Option<Vec<String>> {
+    let map = parse_wpa_status(status_raw);
+    if map.get("state").map(String::as_str) != Some("ENABLED") {
+        return None;
+    }
+    let freq: u32 = map.get("freq")?.parse().ok()?;
+    if !(5000..5900).contains(&freq) {
+        return None;
+    }
+    let vht_w: u32 = map
+        .get("vht_oper_chwidth")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let he_w: u32 = map
+        .get("he_oper_chwidth")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let is_160 = vht_w == 2 || he_w == 2;
+    let is_dfs = (5250..=5730).contains(&freq);
+    if !is_160 && !is_dfs {
+        return None;
+    }
+    let (target_freq, sec_off, center1) = match freq {
+        5180 => ("5180", "1", "5210"),
+        5200 => ("5200", "-1", "5210"),
+        5220 => ("5220", "1", "5210"),
+        5240 => ("5240", "-1", "5210"),
+        5745 => ("5745", "1", "5775"),
+        5765 => ("5765", "-1", "5775"),
+        5785 => ("5785", "1", "5775"),
+        5805 => ("5805", "-1", "5775"),
+        // DFS channel (52–144) or narrow/edge channel: move to safe UNII-1 ch 36 @ 80 MHz
+        _ => ("5180", "1", "5210"),
+    };
+    let mut args = vec![
+        "5".to_owned(),
+        target_freq.to_owned(),
+        format!("sec_channel_offset={sec_off}"),
+        format!("center_freq1={center1}"),
+        "bandwidth=80".to_owned(),
+    ];
+    if map.get("ieee80211ac").map(String::as_str) == Some("1") {
+        args.push("vht".to_owned());
+    }
+    if map.get("ieee80211ax").map(String::as_str) == Some("1") {
+        args.push("he".to_owned());
+    }
+    Some(args)
+}
+
+fn relax_5g_ap_for_concurrency() -> bool {
+    let Some(cli) = hostapd_cli_bin() else {
+        return false;
+    };
+    const HOSTAPD_DIR: &str = "/var/run/hostapd";
+    let Ok(rd) = fs::read_dir(HOSTAPD_DIR) else {
+        return false;
+    };
+    let mut relaxed = false;
+    for entry in rd.flatten() {
+        let Ok(iface) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !iface.starts_with("wlan") {
+            continue;
+        }
+        let Ok(status) = run_cmd(&cli, &["-p", HOSTAPD_DIR, "-i", &iface, "status"]) else {
+            continue;
+        };
+        if let Some(csa_args) = plan_5g_ap_non_dfs_csa(&status) {
+            let mut full_args: Vec<&str> = vec!["-p", HOSTAPD_DIR, "-i", &iface, "chan_switch"];
+            full_args.extend(csa_args.iter().map(String::as_str));
+            if run_cmd(&cli, &full_args).is_ok() {
+                relaxed = true;
+            }
+        }
+    }
+    if relaxed {
+        // Wait for the 5-beacon CSA countdown (~500 ms) so SAP leaves DFS/160 MHz before STA connects.
+        std::thread::sleep(Duration::from_millis(650));
+    }
+    relaxed
+}
+
+fn kick_wpa_retry() {
+    if let Some(cli) = wpa_cli_bin() {
+        run_cmd_ignore(&cli, &["-p", WPA_CTRL_DIR, "-i", STA_IFACE, "bssid_ignore", "clear"]);
+        run_cmd_ignore(&cli, &["-p", WPA_CTRL_DIR, "-i", STA_IFACE, "blacklist", "clear"]);
+        run_cmd_ignore(&cli, &["-p", WPA_CTRL_DIR, "-i", STA_IFACE, "select_network", "0"]);
     }
 }
 
@@ -1790,6 +1900,7 @@ pub struct Store {
     applied_mode: AppliedMode,
     last_dhcp_kick: Option<Instant>,
     last_v6_rs_kick: Option<Instant>,
+    last_ap_relax: Option<Instant>,
     subnet_conflict: Option<String>,
     last_error: Option<String>,
     last_scan: Vec<ScannedNetwork>,
@@ -1810,6 +1921,7 @@ impl Store {
             applied_mode: AppliedMode::None,
             last_dhcp_kick: None,
             last_v6_rs_kick: None,
+            last_ap_relax: None,
             subnet_conflict: None,
             last_error: None,
             last_scan: Vec::new(),
@@ -1920,6 +2032,7 @@ impl Store {
         self.routing_active = false;
         self.applied_mode = AppliedMode::None;
         self.last_dhcp_kick = None;
+        self.last_ap_relax = None;
         self.subnet_conflict = None;
     }
 
@@ -1928,6 +2041,9 @@ impl Store {
         set_oem_datastall_monitor(false);
         self.teardown_runtime(false);
         set_wlan_ssr_level("RELATED");
+        if relax_5g_ap_for_concurrency() {
+            self.last_ap_relax = Some(Instant::now());
+        }
         ensure_sta_iface()?;
         write_udhcpc_script()?;
 
@@ -2281,9 +2397,22 @@ impl Store {
             }
             self.last_dhcp_kick = None;
             self.last_v6_rs_kick = None;
+            // If local 5GHz AP is in 160 MHz or DFS channel (e.g. after a previous 160 MHz
+            // upstream or OEM reload), relax it to non-DFS 80 MHz so QCA6390 allows STA connect.
+            let should_relax = self
+                .last_ap_relax
+                .map(|t| t.elapsed() >= Duration::from_secs(25))
+                .unwrap_or(true);
+            if should_relax && read_pid(WPA_PID_PATH).is_some() {
+                self.last_ap_relax = Some(Instant::now());
+                if relax_5g_ap_for_concurrency() {
+                    kick_wpa_retry();
+                }
+            }
             self.apply_disconnected_policy();
             return;
         }
+        self.last_ap_relax = None;
 
         if self.config.ipv6_enabled {
             let (cur_v6_addr, cur_v6_gw) = read_sta_ipv6();
@@ -2870,14 +2999,102 @@ BSS 82:af:ca:5c:ac:27(on zwrt_sta0)
             ..Config::default()
         };
         let conf = render_wpa_conf(&cfg).unwrap();
+        assert!(conf.contains("sae_pwe=2"));
         assert!(conf.contains("ssid=e6b58be8af9557694669"));
         assert!(conf.contains("key_mgmt=WPA-PSK SAE"));
         assert!(conf.contains("psk=\"password123\""));
+
+        cfg.security = "wpa2".into();
+        let wpa2_conf = render_wpa_conf(&cfg).unwrap();
+        assert!(wpa2_conf.contains("key_mgmt=WPA-PSK\n"));
+        assert!(wpa2_conf.contains("ieee80211w=1\n"));
 
         cfg.security = "open".into();
         cfg.password.clear();
         let open_conf = render_wpa_conf(&cfg).unwrap();
         assert!(open_conf.contains("key_mgmt=NONE"));
+    }
+
+    #[test]
+    fn plans_non_dfs_80mhz_csa_for_160mhz_and_dfs_5g_ap() {
+        let ap_160_ch36 = "\
+state=ENABLED
+freq=5180
+channel=36
+vht_oper_chwidth=2
+he_oper_chwidth=2
+ieee80211ac=1
+ieee80211ax=1
+";
+        assert_eq!(
+            plan_5g_ap_non_dfs_csa(ap_160_ch36),
+            Some(vec![
+                "5".into(),
+                "5180".into(),
+                "sec_channel_offset=1".into(),
+                "center_freq1=5210".into(),
+                "bandwidth=80".into(),
+                "vht".into(),
+                "he".into(),
+            ])
+        );
+
+        let ap_160_ch48 = "\
+state=ENABLED
+freq=5240
+vht_oper_chwidth=2
+he_oper_chwidth=2
+ieee80211ac=1
+ieee80211ax=1
+";
+        assert_eq!(
+            plan_5g_ap_non_dfs_csa(ap_160_ch48),
+            Some(vec![
+                "5".into(),
+                "5240".into(),
+                "sec_channel_offset=-1".into(),
+                "center_freq1=5210".into(),
+                "bandwidth=80".into(),
+                "vht".into(),
+                "he".into(),
+            ])
+        );
+
+        let ap_dfs_ch52 = "\
+state=ENABLED
+freq=5260
+vht_oper_chwidth=1
+he_oper_chwidth=1
+ieee80211ac=1
+";
+        assert_eq!(
+            plan_5g_ap_non_dfs_csa(ap_dfs_ch52),
+            Some(vec![
+                "5".into(),
+                "5180".into(),
+                "sec_channel_offset=1".into(),
+                "center_freq1=5210".into(),
+                "bandwidth=80".into(),
+                "vht".into(),
+            ])
+        );
+
+        let ap_safe_80 = "\
+state=ENABLED
+freq=5180
+vht_oper_chwidth=1
+he_oper_chwidth=1
+ieee80211ac=1
+ieee80211ax=1
+";
+        assert_eq!(plan_5g_ap_non_dfs_csa(ap_safe_80), None);
+
+        let ap_2g = "\
+state=ENABLED
+freq=2437
+vht_oper_chwidth=0
+";
+        assert_eq!(plan_5g_ap_non_dfs_csa(ap_2g), None);
     }
 
     #[test]
