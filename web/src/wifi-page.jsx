@@ -120,6 +120,10 @@ export function WifiPage() {
   const state = resource.data?.state,
     wifi = resource.data?.wifi,
     opts = resource.data?.opts;
+  const main2gOn = String(wifi?.main_2g?.disabled) === "0";
+  const main5gOn = String(wifi?.main_5g?.disabled) === "0";
+  const zeroBandsWhileModuleOn =
+    state?.wlan?.enabled === 1 && wifi?.main_2g && wifi?.main_5g && !main2gOn && !main5gOn;
   const dfs = wifi?.dfs || state?.wlan?.dfs || null;
   const radioState = wifi?.radio_state || state?.wlan?.radio_state || null;
   const watchingDfs =
@@ -198,6 +202,30 @@ export function WifiPage() {
         >
           <Stack>
             <DfsStatusAlert dfs={dfs} radioState={radioState} />
+            {zeroBandsWhileModuleOn && (
+              <Alert color="yellow" variant="light" title="2.4 GHz 与 5 GHz 主网络均已关闭">
+                <Group justify="space-between" align="center" gap="sm" wrap="wrap">
+                  <Text size="xs" style={{ flex: 1 }}>
+                    中兴原厂固件不支持「总开关开启但所有频段全关」，空载会异常重启 5GHz 无线并触发 DFS 检测。请关闭 Wi-Fi 总开关或重新开启任一频段。
+                  </Text>
+                  <Button
+                    size="compact-xs"
+                    variant="light"
+                    color="yellow"
+                    disabled={op.busy}
+                    onClick={() =>
+                      void apply(
+                        "wifi.set_module",
+                        { enabled: 0 },
+                        (r) => r.state.wlan?.enabled === 0,
+                      )
+                    }
+                  >
+                    关闭 Wi-Fi 总开关
+                  </Button>
+                </Group>
+              </Alert>
+            )}
             <Switch
               label="Wi-Fi 总开关"
               checked={state?.wlan?.enabled === 1}
@@ -261,9 +289,10 @@ export function WifiPage() {
                 section={section}
                 current={wifi[section]}
                 moduleOn={state?.wlan?.enabled === 1}
-                refresh={() => {
-                  setWatchUntil(Date.now() + 15000);
-                  void resource.refresh();
+                otherMainOn={section === "main_5g" ? main2gOn : main5gOn}
+                refresh={(watch = true) => {
+                  if (watch) setWatchUntil(Date.now() + 15000);
+                  return resource.refresh();
                 }}
               />
             ) : (
@@ -317,7 +346,7 @@ export function WifiPage() {
     </Stack>
   );
 }
-function WifiBand({ api, section, current, moduleOn, refresh }) {
+function WifiBand({ api, section, current, moduleOn, otherMainOn, refresh }) {
   const { ask } = useServices(),
     op = useOperation(),
     [form, setForm] = useState(null),
@@ -381,6 +410,23 @@ function WifiBand({ api, section, current, moduleOn, refresh }) {
             params.wireless_mode = form.wireless_mode;
           }
         }
+        if (toggle === false && !otherMainOn) {
+          if (
+            !(await ask({
+              title: "关闭最后一个启用的频段？",
+              body: (
+                <Text size="sm">
+                  2.4 GHz 与 5 GHz 主网络均关闭时，将自动联动关闭「Wi-Fi 总开关」彻底停用无线模块（不会触发 DFS 雷达检测）。
+                </Text>
+              ),
+            }))
+          )
+            return null;
+          await api.control("wifi.set_module", { enabled: 0 }, { timeout: 30000 });
+          await refresh(false);
+          const st = await api.request("/state");
+          return st?.wlan?.enabled === 0;
+        }
         if (
           !(await ask({
             title: `应用 ${five ? "5" : "2.4"} GHz 设置？`,
@@ -390,7 +436,12 @@ function WifiBand({ api, section, current, moduleOn, refresh }) {
           }))
         )
           return null;
-        await api.control("wifi.configure", params, { timeout: 45000 });
+        const res = await api.control("wifi.configure", params, { timeout: 45000 });
+        if (res?.module_disabled) {
+          await refresh();
+          const st = await api.request("/state");
+          return st?.wlan?.enabled === 0;
+        }
         const next = await api.control("wifi.status"),
           read = next[section];
         const verified =

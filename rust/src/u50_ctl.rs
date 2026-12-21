@@ -1426,6 +1426,40 @@ impl Ctl {
         {
             return Outcome::Failed("OEM Wi-Fi radio configuration unavailable".into());
         }
+        // On ZTE U50 Pro OEM firmware, disabling the last active main band via
+        // `setAccessPointInfo` while `wifi_onoff_state=1` does NOT power off the
+        // radio — instead the OEM script reloads `wlan.ko` into phantom 160MHz
+        // DFS APs. Automatically power off the Wi-Fi module cleanly instead, and
+        // preserve this band's saved switch state so turning the master switch
+        // back on restores it cleanly.
+        if ap_index == "0" && enabled == Some(false) && wanted.is_empty() && !radio_changed {
+            let other_band = if band == "a" { "b" } else { "a" };
+            let other_on = self
+                .wifi_row(other_band, "0")
+                .await
+                .and_then(|r| {
+                    r.get("AccessPointSwitchStatus")
+                        .and_then(Value::as_str)
+                        .map(|v| v == "1")
+                })
+                .unwrap_or(false);
+            if !other_on {
+                if let Err(error) = self
+                    .write("switchWiFiModule", &[("SwitchOption", "0".into())])
+                    .await
+                {
+                    return Outcome::Failed(error);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let verified = self.field("wifi_onoff_state").await.as_deref() == Some("0");
+                return Outcome::Ok(json!({
+                    "section": section,
+                    "changed": true,
+                    "module_disabled": true,
+                    "verified": verified
+                }));
+            }
+        }
         let ap_changed = !row_matches(&current);
         if !ap_changed && !radio_changed {
             return Outcome::Ok(json!({"section":section,"changed":false,"verified":true}));
