@@ -126,8 +126,12 @@ export function WifiPage() {
     state?.wlan?.enabled === 1 && wifi?.main_2g && wifi?.main_5g && !main2gOn && !main5gOn;
   const dfs = wifi?.dfs || state?.wlan?.dfs || null;
   const radioState = wifi?.radio_state || state?.wlan?.radio_state || null;
+  const wlanUnknown = state?.wlan?.enabled == null;
   const watchingDfs =
-    Boolean(dfs?.active) || radioState === "starting" || watchUntil > Date.now();
+    wlanUnknown ||
+    Boolean(dfs?.active) ||
+    radioState === "starting" ||
+    watchUntil > Date.now();
   useEffect(() => {
     if (!watchingDfs) return;
     let alive = true;
@@ -142,12 +146,12 @@ export function WifiPage() {
         setWatchUntil(0);
       }
     };
-    const timer = setInterval(() => void poll(), 2500);
+    const timer = setInterval(() => void poll(), wlanUnknown ? 1200 : 2500);
     return () => {
       alive = false;
       clearInterval(timer);
     };
-  }, [watchingDfs, watchUntil]);
+  }, [watchingDfs, wlanUnknown, watchUntil]);
   async function apply(action, params, verify) {
     if (
       !(await ask({
@@ -166,7 +170,7 @@ export function WifiPage() {
         const next = await loadWifi(api);
         resource.setData(next);
         if (
-          (action === "wifi.set_module" && params?.enabled === 1) ||
+          action === "wifi.set_module" ||
           action === "wifi.set_dual_band" ||
           action === "wifi.configure"
         ) {
@@ -228,8 +232,9 @@ export function WifiPage() {
             )}
             <Switch
               label="Wi-Fi 总开关"
+              description={wlanUnknown ? "正在同步无线模块状态…" : undefined}
               checked={state?.wlan?.enabled === 1}
-              disabled={op.busy || state?.wlan?.enabled == null}
+              disabled={op.busy}
               onChange={(e) => {
                 const enabled = e.target.checked;
                 void apply(
@@ -423,7 +428,7 @@ function WifiBand({ api, section, current, moduleOn, otherMainOn, refresh }) {
           )
             return null;
           await api.control("wifi.set_module", { enabled: 0 }, { timeout: 30000 });
-          await refresh(false);
+          await refresh(true);
           const st = await api.request("/state");
           return st?.wlan?.enabled === 0;
         }
@@ -431,16 +436,25 @@ function WifiBand({ api, section, current, moduleOn, otherMainOn, refresh }) {
           !(await ask({
             title: `应用 ${five ? "5" : "2.4"} GHz 设置？`,
             body: (
-              <Text size="sm">热点可能重启，请准备好以新配置重新连接。</Text>
+              <Text size="sm">
+                {toggle === true && !moduleOn
+                  ? "Wi-Fi 总开关当前已关闭，启用此频段将同时开启 Wi-Fi 总开关。"
+                  : "热点可能重启，请准备好以新配置重新连接。"}
+              </Text>
             ),
           }))
         )
           return null;
         const res = await api.control("wifi.configure", params, { timeout: 45000 });
         if (res?.module_disabled) {
-          await refresh();
+          await refresh(true);
           const st = await api.request("/state");
           return st?.wlan?.enabled === 0;
+        }
+        if (res?.module_enabled) {
+          await refresh(true);
+          const st = await api.request("/state");
+          return st?.wlan?.enabled === 1;
         }
         const next = await api.control("wifi.status"),
           read = next[section];
@@ -502,7 +516,7 @@ function WifiBand({ api, section, current, moduleOn, otherMainOn, refresh }) {
           <Switch
             label="启用此频段"
             checked={moduleOn && String(current.disabled) === "0"}
-            disabled={op.busy || !moduleOn}
+            disabled={op.busy}
             onChange={(e) => void save(e.target.checked)}
           />
           {input("ssid", "SSID")}

@@ -1426,13 +1426,20 @@ impl Ctl {
         {
             return Outcome::Failed("OEM Wi-Fi radio configuration unavailable".into());
         }
+        let settings_unchanged = current_text("SSID") == target.ssid
+            && wifi_decode_key(&current_text("Password")) == target.key
+            && wifi_status_encryption(&current_text("AuthMode")) == target.encryption
+            && current_text("ApBroadcastDisabled") == target.hidden
+            && current_text("ApIsolate") == target.isolate
+            && current_text("Pmf_switch") == target.pmf
+            && current_text("ApMaxStationNumber") == target.maxassoc;
         // On ZTE U50 Pro OEM firmware, disabling the last active main band via
         // `setAccessPointInfo` while `wifi_onoff_state=1` does NOT power off the
         // radio — instead the OEM script reloads `wlan.ko` into phantom 160MHz
         // DFS APs. Automatically power off the Wi-Fi module cleanly instead, and
         // preserve this band's saved switch state so turning the master switch
         // back on restores it cleanly.
-        if ap_index == "0" && enabled == Some(false) && wanted.is_empty() && !radio_changed {
+        if ap_index == "0" && enabled == Some(false) && settings_unchanged && !radio_changed {
             let other_band = if band == "a" { "b" } else { "a" };
             let other_on = self
                 .wifi_row(other_band, "0")
@@ -1450,8 +1457,7 @@ impl Ctl {
                 {
                     return Outcome::Failed(error);
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let verified = self.field("wifi_onoff_state").await.as_deref() == Some("0");
+                let verified = self.wait_wifi_module("0").await;
                 return Outcome::Ok(json!({
                     "section": section,
                     "changed": true,
@@ -1460,8 +1466,10 @@ impl Ctl {
                 }));
             }
         }
+        let module_was_off =
+            ap_index == "0" && enabled == Some(true) && self.field("wifi_onoff_state").await.as_deref() == Some("0");
         let ap_changed = !row_matches(&current);
-        if !ap_changed && !radio_changed {
+        if !ap_changed && !radio_changed && !module_was_off {
             return Outcome::Ok(json!({"section":section,"changed":false,"verified":true}));
         }
         target.channel = channel_target;
@@ -1472,13 +1480,6 @@ impl Ctl {
         if ap_changed {
             // Mirror the WebUI builder: a switch-only change submits the switch
             // status alone; otherwise the complete set is re-sent.
-            let settings_unchanged = current_text("SSID") == target.ssid
-                && wifi_decode_key(&current_text("Password")) == target.key
-                && wifi_status_encryption(&current_text("AuthMode")) == target.encryption
-                && current_text("ApBroadcastDisabled") == target.hidden
-                && current_text("ApIsolate") == target.isolate
-                && current_text("Pmf_switch") == target.pmf
-                && current_text("ApMaxStationNumber") == target.maxassoc;
             let switch_only =
                 settings_unchanged && current_text("AccessPointSwitchStatus") != target.enabled;
             form = vec![
@@ -1592,6 +1593,21 @@ impl Ctl {
                     "Wi-Fi radio write was accepted but readback did not match".into(),
                 );
             }
+        }
+        if module_was_off {
+            if let Err(error) = self
+                .write("switchWiFiModule", &[("SwitchOption", "1".into())])
+                .await
+            {
+                return Outcome::Failed(error);
+            }
+            let verified = self.wait_wifi_module("1").await;
+            return Outcome::Ok(json!({
+                "section": section,
+                "changed": true,
+                "module_enabled": true,
+                "verified": verified
+            }));
         }
         Outcome::Ok(json!({"section":section,"changed":true,"verified":true}))
     }
@@ -3201,23 +3217,35 @@ impl Ctl {
     }
 
     /// Master Wi-Fi switch (`SET_WIFI_INFO`); the state is read back from
+    async fn wait_wifi_module(&self, expected: &str) -> bool {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if self.field("wifi_onoff_state").await.as_deref() == Some(expected) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// `wifi_onoff_state`.
     async fn wifi_set_module(&self, params: &Value) -> Outcome {
         let enabled = match integer(params, "enabled") {
             Ok(Some(v @ (0 | 1))) => v,
             _ => return Outcome::Invalid("enabled must be 0 or 1".into()),
         };
+        let target = enabled.to_string();
         // The U50 Pro firmware has `switchWiFiModule` (not `SET_WIFI_INFO`)
         // and takes `SwitchOption` (not `wifiEnabled`), matching the WebUI.
         if let Err(error) = self
-            .write("switchWiFiModule", &[("SwitchOption", enabled.to_string())])
+            .write("switchWiFiModule", &[("SwitchOption", target.clone())])
             .await
         {
             return Outcome::Failed(error);
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let verified =
-            self.field("wifi_onoff_state").await.as_deref() == Some(enabled.to_string().as_str());
+        let verified = self.wait_wifi_module(&target).await;
         Outcome::Ok(json!({"enabled":enabled,"verified":verified}))
     }
 
