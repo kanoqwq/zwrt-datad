@@ -177,5 +177,16 @@ if [ "$old_binary" = 1 ]; then
     cp -p "$STAGE/old.zwrt-datad" "$DIR/zwrt-datad.prev.new"
     mv -f "$DIR/zwrt-datad.prev.new" "$DIR/zwrt-datad.prev"
 fi
+# On stock U50 Pro firmware, firmware-ubi-mount.sh wipes /cache on boot if usage > 35%
+# and none of /cache/delta.bin, /cache/delta.package, or /cache/update.flg exists.
+# Create an empty /cache/delta.package guard when no FOTA download/auto-update is active.
+if [ -f /etc/initscripts/firmware-ubi-mount.sh ] && [ ! -e /cache/delta.package ] && [ ! -e /cache/delta.bin ]; then
+    dm_auto=$(cfg get dm_auto_download 2>/dev/null || true)
+    ota_state=$(cfg get ota_current_upgrade_state 2>/dev/null || true)
+    if [ "$dm_auto" != 1 ] && { [ -z "$ota_state" ] || [ "$ota_state" = fota_idle ]; }; then
+        mkdir -p /cache/restore 2>/dev/null || true
+        ( umask 022; : >> /cache/delta.package ) 2>/dev/null || true
+    fi
+fi
 sync
 committed=1

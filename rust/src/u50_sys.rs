@@ -7,7 +7,13 @@
 //! `ZWRT_DATAD_U50_ROOT` for fixture tests.
 use crate::command;
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, fs, net::IpAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const MAX_ZONES: usize = 64;
 const MAX_CLIENTS: usize = 32;
@@ -690,6 +696,91 @@ pub fn hostapd_dfs_json(status: &HostapdRadioStatus) -> Value {
     })
 }
 
+/// On U50 Pro / MU5120 stock firmware, `/etc/initscripts/firmware-ubi-mount.sh`
+/// formats the entire `/cache` UBIFS volume on boot if usage exceeds 35% and
+/// none of `/cache/delta.bin`, `/cache/delta.package`, or `/cache/update.flg`
+/// exists. Maintain a zero-byte `/cache/delta.package` guard ONLY when:
+/// - `data_dir` lives under `/cache/` and the U50 UBI mount script is present,
+/// - no real FOTA package/upgrade is active (`delta.bin` absent and
+///   `ota_current_upgrade_state` is empty or `fota_idle`), and
+/// - `dm_auto_download` is not `"1"` (so `zte_dm` never treats it as an
+///   auto-install update on sleep/shutdown).
+/// Never overwrites an existing file (uses `O_CREAT | O_EXCL`).
+pub fn ensure_u50_cache_wipe_guard(data_dir: &Path) -> bool {
+    if !data_dir.starts_with("/cache") {
+        return false;
+    }
+    let cache_root = Path::new("/cache");
+    let mount_script = Path::new("/etc/initscripts/firmware-ubi-mount.sh");
+    let cfg = tool("ZWRT_DATAD_U50_CFG_BIN", "/usr/bin/cfg");
+    ensure_cache_wipe_guard_in(cache_root, mount_script, &cfg)
+}
+
+pub fn is_u50_cache_wipe_protected(data_dir: &Path) -> bool {
+    if !data_dir.starts_with("/cache") {
+        return true;
+    }
+    let mount_script = Path::new("/etc/initscripts/firmware-ubi-mount.sh");
+    if !mount_script.is_file() {
+        return true;
+    }
+    Path::new("/cache/delta.package").is_file() || Path::new("/cache/delta.bin").is_file()
+}
+
+fn read_cfg_value_sync(cfg_bin: &str, key: &str) -> Option<String> {
+    if !Path::new(cfg_bin).is_file() {
+        return None;
+    }
+    let out = std::process::Command::new(cfg_bin)
+        .args(["get", key])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn ensure_cache_wipe_guard_in(cache_root: &Path, mount_script: &Path, cfg_bin: &str) -> bool {
+    if !mount_script.is_file() || !cache_root.is_dir() {
+        return false;
+    }
+    // firmware-ubi-mount.sh:468 also wipes /cache if /cache/restore is missing.
+    let restore_dir = cache_root.join("restore");
+    if !restore_dir.is_dir() {
+        let _ = fs::create_dir_all(&restore_dir);
+    }
+    let guard = cache_root.join("delta.package");
+    if guard.is_file() {
+        return true;
+    }
+    if cache_root.join("delta.bin").is_file() {
+        return true;
+    }
+    if let Some(auto_dl) = read_cfg_value_sync(cfg_bin, "dm_auto_download") {
+        if auto_dl == "1" {
+            return false;
+        }
+    }
+    if let Some(state) = read_cfg_value_sync(cfg_bin, "ota_current_upgrade_state") {
+        if !state.is_empty() && state != "fota_idle" {
+            return false;
+        }
+    }
+    match OpenOptions::new().write(true).create_new(true).open(&guard) {
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&guard, fs::Permissions::from_mode(0o644));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,5 +1198,31 @@ cac_time_left_seconds=N/A
 
         let starting = parse_hostapd_status("wlan0", "state=ACS\n").unwrap();
         assert_eq!(starting.state, "starting");
+    }
+
+    #[test]
+    fn cache_wipe_guard_creates_empty_sentinel_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "u50-cache-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let script = dir.join("firmware-ubi-mount.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+
+        // Missing cfg binary defaults to safe idle assumption -> creates 0-byte delta.package
+        assert!(ensure_cache_wipe_guard_in(&cache, &script, "/nonexistent/cfg"));
+        let guard = cache.join("delta.package");
+        assert!(guard.is_file());
+        assert_eq!(fs::metadata(&guard).unwrap().len(), 0);
+
+        // Never overwrites an existing non-empty delta.package
+        fs::write(&guard, b"real-fota").unwrap();
+        assert!(ensure_cache_wipe_guard_in(&cache, &script, "/nonexistent/cfg"));
+        assert_eq!(fs::read(&guard).unwrap(), b"real-fota");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -291,6 +291,8 @@ pub struct DataFileInfo {
     pub name: String,
     pub bytes: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub compressed: bool,
 }
 
 pub struct Store {
@@ -1943,7 +1945,7 @@ impl Store {
         let Ok(rd) = fs::read_dir(&dir) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut by_name: BTreeMap<String, DataFileInfo> = BTreeMap::new();
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else {
                 continue;
@@ -1951,8 +1953,19 @@ impl Store {
             if !meta.is_file() {
                 continue;
             }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            let Some(raw_name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
+            };
+            if raw_name.contains(".tmp-") {
+                continue;
+            }
+            let (name, compressed) = if let Some(base) = raw_name.strip_suffix(".gz") {
+                if base.is_empty() {
+                    continue;
+                }
+                (base.to_owned(), true)
+            } else {
+                (raw_name, false)
             };
             let updated_at = meta
                 .modified()
@@ -1960,14 +1973,21 @@ impl Store {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            out.push(DataFileInfo {
-                name,
+            let info = DataFileInfo {
+                name: name.clone(),
                 bytes: meta.len(),
                 updated_at,
-            });
+                compressed,
+            };
+            // Prefer compressed entry if both somehow exist
+            match by_name.get(&name) {
+                Some(prev) if prev.compressed && !info.compressed => {}
+                _ => {
+                    by_name.insert(name, info);
+                }
+            }
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
+        by_name.into_values().collect()
     }
 
     pub fn read_user_yaml(&self) -> Option<String> {
@@ -2013,7 +2033,8 @@ impl Store {
             + fs::metadata(self.core_gz_path())
                 .map(|m| m.len())
                 .unwrap_or(0);
-        check_storage_headroom(&cat_dir, prepared.payload_bytes, existing_size)?;
+        let _ = crate::u50_sys::ensure_u50_cache_wipe_guard(&self.data_dir);
+        check_storage_headroom(&self.data_dir, &cat_dir, prepared.payload_bytes, existing_size)?;
 
         let target_path = if prepared.compressed {
             let _ = fs::remove_file(self.core_path());
@@ -2041,6 +2062,7 @@ impl Store {
         self.last_error.clear();
         self.restart_failures = 0;
         self.next_retry_at = None;
+        let _ = crate::u50_sys::ensure_u50_cache_wipe_guard(&self.data_dir);
         if self.config.enabled && self.yaml_path().is_file() {
             if let Err(err) = self.start_core_and_firewall() {
                 self.last_error = err.clone();
@@ -2073,10 +2095,48 @@ impl Store {
         }
         let dir = self.data_files_dir();
         fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
-        let target = dir.join(&safe);
-        let existing = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-        check_storage_headroom(&dir, bytes.len() as u64, existing)?;
-        atomic_write_file(&target, bytes, 0o644)?;
+        let raw_target = dir.join(&safe);
+        let gz_target = dir.join(format!("{safe}.gz"));
+        let existing = fs::metadata(&raw_target).map(|m| m.len()).unwrap_or(0)
+            + fs::metadata(&gz_target).map(|m| m.len()).unwrap_or(0);
+
+        let _ = crate::u50_sys::ensure_u50_cache_wipe_guard(&self.data_dir);
+        // Compress rule databases >= 128 KiB to save /cache flash (especially U50 Pro's
+        // 35% /cache threshold), decompressing into /tmp/zwrt-cat on startup.
+        let mut stored_compressed = false;
+        if bytes.len() >= 128 * 1024 && !bytes.starts_with(&[0x1f, 0x8b]) {
+            let tmp_dir = std::env::temp_dir();
+            let tmp_in = tmp_dir.join(format!("zwrt-cat-data-in-{}", random_hex(6)));
+            let tmp_gz = tmp_dir.join(format!("zwrt-cat-data-gz-{}", random_hex(6)));
+            if fs::write(&tmp_in, bytes).is_ok() {
+                if let Ok(gz_len) = gzip_compress_file(&tmp_in, &tmp_gz) {
+                    if gz_len > 0 && gz_len < bytes.len() as u64 {
+                        check_storage_headroom(&self.data_dir, &dir, gz_len, existing)?;
+                        let tmp_dst = dir.join(format!("{safe}.gz.tmp-{}", random_hex(4)));
+                        if fs::copy(&tmp_gz, &tmp_dst).is_ok() {
+                            #[cfg(unix)]
+                            let _ = fs::set_permissions(&tmp_dst, fs::Permissions::from_mode(0o644));
+                            if fs::rename(&tmp_dst, &gz_target).is_ok() {
+                                let _ = fs::remove_file(&raw_target);
+                                stored_compressed = true;
+                            } else {
+                                let _ = fs::remove_file(&tmp_dst);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_file(&tmp_in);
+            let _ = fs::remove_file(&tmp_gz);
+        }
+
+        if !stored_compressed {
+            check_storage_headroom(&self.data_dir, &dir, bytes.len() as u64, existing)?;
+            atomic_write_file(&raw_target, bytes, 0o644)?;
+            let _ = fs::remove_file(&gz_target);
+        }
+
+        let _ = crate::u50_sys::ensure_u50_cache_wipe_guard(&self.data_dir);
         if self.running_pid().is_some() {
             let _ = self.link_data_files_into_runtime();
         }
@@ -2086,7 +2146,11 @@ impl Store {
     pub fn delete_data_file(&mut self, name: &str) -> Result<Value, String> {
         let safe = validate_data_filename(name)?;
         let _ = fs::remove_file(self.data_files_dir().join(&safe));
+        let _ = fs::remove_file(self.data_files_dir().join(format!("{safe}.gz")));
         let _ = fs::remove_file(Path::new(RUNTIME_DIR).join(&safe));
+        if let Some(alias) = data_file_alias(&safe) {
+            let _ = fs::remove_file(Path::new(RUNTIME_DIR).join(alias));
+        }
         Ok(self.status_json())
     }
 
@@ -2157,27 +2221,53 @@ impl Store {
                 if !src.is_file() {
                     continue;
                 }
-                let fname = entry.file_name();
-                let dst = Path::new(RUNTIME_DIR).join(&fname);
-                let _ = fs::remove_file(&dst);
-                #[cfg(unix)]
-                let _ = symlink(&src, &dst);
-                // Provide common case-sensitive filename aliases in /tmp/zwrt-cat so any YAML finds them
-                if let Some(name_str) = fname.to_str() {
-                    let alias = match name_str {
-                        "Country.mmdb" => Some("country.mmdb"),
-                        "country.mmdb" => Some("Country.mmdb"),
-                        "ASN.mmdb" => Some("GeoLite2-ASN.mmdb"),
-                        "GeoLite2-ASN.mmdb" => Some("ASN.mmdb"),
-                        _ => None,
-                    };
-                    if let Some(a) = alias {
-                        let adst = Path::new(RUNTIME_DIR).join(a);
-                        if !adst.exists() {
+                let Some(raw_name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if raw_name.contains(".tmp-") {
+                    continue;
+                }
+                let (runtime_name, is_gz) = if let Some(base) = raw_name.strip_suffix(".gz") {
+                    if base.is_empty() {
+                        continue;
+                    }
+                    (base.to_owned(), true)
+                } else {
+                    (raw_name, false)
+                };
+                let dst = Path::new(RUNTIME_DIR).join(&runtime_name);
+                if is_gz {
+                    let src_mtime = fs::metadata(&src).and_then(|m| m.modified()).ok();
+                    let up_to_date = fs::symlink_metadata(&dst)
+                        .ok()
+                        .filter(|m| m.file_type().is_file() && m.len() > 0)
+                        .and_then(|m| m.modified().ok())
+                        .is_some_and(|dm| src_mtime.is_none_or(|sm| dm >= sm));
+                    if !up_to_date {
+                        let tmp = Path::new(RUNTIME_DIR)
+                            .join(format!("{runtime_name}.tmp-{}", random_hex(4)));
+                        if gzip_decompress_to_file(&src, &tmp).is_ok() {
                             #[cfg(unix)]
-                            let _ = symlink(&src, &adst);
+                            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+                            let _ = fs::remove_file(&dst);
+                            if fs::rename(&tmp, &dst).is_err() {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                        } else {
+                            let _ = fs::remove_file(&tmp);
                         }
                     }
+                } else {
+                    let _ = fs::remove_file(&dst);
+                    #[cfg(unix)]
+                    let _ = symlink(&src, &dst);
+                }
+                // Provide common case-sensitive filename aliases in /tmp/zwrt-cat so any YAML finds them
+                if let Some(a) = data_file_alias(&runtime_name) {
+                    let adst = Path::new(RUNTIME_DIR).join(a);
+                    let _ = fs::remove_file(&adst);
+                    #[cfg(unix)]
+                    let _ = symlink(&dst, &adst);
                 }
             }
         }
@@ -2420,6 +2510,7 @@ impl Store {
     /// Periodic health check & firewall self-healing. Returns true if core was just restarted
     /// (so caller can re-apply persisted group selections via loopback controller).
     pub fn reconcile(&mut self) -> bool {
+        let _ = crate::u50_sys::ensure_u50_cache_wipe_guard(&self.data_dir);
         if !self.config.enabled {
             return false;
         }
@@ -2490,7 +2581,9 @@ impl Store {
             "error"
         };
         let data_files = self.list_data_files();
-        let cache_free_bytes = path_free_bytes(&self.data_dir).unwrap_or(0);
+        let (cache_free_bytes, cache_total_bytes, cache_used_pct) =
+            path_storage_stats(&self.data_dir).unwrap_or((0, 0, 0));
+        let cache_wipe_protected = crate::u50_sys::is_u50_cache_wipe_protected(&self.data_dir);
 
         json!({
             "enabled": self.config.enabled,
@@ -2502,6 +2595,9 @@ impl Store {
             "firewall_active": running && self.firewall_active,
             "last_error": self.last_error,
             "cache_free_bytes": cache_free_bytes,
+            "cache_total_bytes": cache_total_bytes,
+            "cache_used_pct": cache_used_pct,
+            "cache_wipe_protected": cache_wipe_protected,
             "core": core,
             "yaml": {
                 "installed": yaml_installed,
@@ -2712,8 +2808,18 @@ pub async fn download_bounded(
     }
 }
 
+fn data_file_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "Country.mmdb" => Some("country.mmdb"),
+        "country.mmdb" => Some("Country.mmdb"),
+        "ASN.mmdb" => Some("GeoLite2-ASN.mmdb"),
+        "GeoLite2-ASN.mmdb" => Some("ASN.mmdb"),
+        _ => None,
+    }
+}
+
 #[cfg(unix)]
-fn path_free_bytes(path: &Path) -> Option<u64> {
+fn path_storage_stats(path: &Path) -> Option<(u64, u64, u8)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let check_path = if path.exists() {
@@ -2732,16 +2838,29 @@ fn path_free_bytes(path: &Path) -> Option<u64> {
     } else {
         stat.f_bsize as u64
     };
-    Some((stat.f_bavail as u64).saturating_mul(bsize))
+    let total = (stat.f_blocks as u64).saturating_mul(bsize);
+    let free = (stat.f_bavail as u64).saturating_mul(bsize);
+    let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(bsize));
+    let used_pct = if total > 0 {
+        ((used.saturating_mul(100)) / total).min(100) as u8
+    } else {
+        0
+    };
+    Some((free, total, used_pct))
 }
 
 #[cfg(not(unix))]
-fn path_free_bytes(_path: &Path) -> Option<u64> {
+fn path_storage_stats(_path: &Path) -> Option<(u64, u64, u8)> {
     None
 }
 
-fn check_storage_headroom(dir: &Path, incoming_bytes: u64, existing_bytes: u64) -> Result<(), String> {
-    let Some(free) = path_free_bytes(dir) else {
+fn check_storage_headroom(
+    data_dir: &Path,
+    dir: &Path,
+    incoming_bytes: u64,
+    existing_bytes: u64,
+) -> Result<(), String> {
+    let Some((free, total, _used_pct)) = path_storage_stats(dir) else {
         return Ok(());
     };
     let effective_free = free.saturating_add(existing_bytes);
@@ -2752,6 +2871,18 @@ fn check_storage_headroom(dir: &Path, incoming_bytes: u64, existing_bytes: u64) 
             effective_free as f64 / (1024.0 * 1024.0),
             required as f64 / (1024.0 * 1024.0)
         ));
+    }
+    // Fail-safe: on U50 Pro without the /cache/delta.package wipe guard, never allow
+    // writes that could push /cache past 32% (below OEM firmware-ubi-mount.sh's 35% wipe cliff).
+    if total > 0 && !crate::u50_sys::is_u50_cache_wipe_protected(data_dir) {
+        let projected_free = effective_free.saturating_sub(incoming_bytes);
+        let projected_used = total.saturating_sub(projected_free);
+        let projected_pct = projected_used.saturating_mul(100) / total;
+        if projected_pct > 32 {
+            return Err(format!(
+                "已拦截写入：当前设备未启用 /cache 防清理保护，写入后分区占用将达 {projected_pct}%（超过 32% 安全上限，重启可能被系统清空 /cache），请先改用精简版规则库或释放空间"
+            ));
+        }
     }
     Ok(())
 }
@@ -3195,5 +3326,29 @@ rules:
         assert!(after.contains("line-4999"));
         assert!(!after.contains("line-0000"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn data_file_compresses_large_payload_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("zwrt-cat-data-test-{}", random_hex(5)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::load(&dir);
+
+        // 256 KiB repetitive payload compresses well below original size
+        let payload = vec![b'A'; 256 * 1024];
+        store.save_data_file("geosite.dat", &payload).unwrap();
+
+        let files = store.list_data_files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "geosite.dat");
+        assert!(files[0].compressed);
+        assert!(files[0].bytes < payload.len() as u64);
+        assert!(store.data_files_dir().join("geosite.dat.gz").is_file());
+        assert!(!store.data_files_dir().join("geosite.dat").exists());
+
+        store.delete_data_file("geosite.dat").unwrap();
+        assert!(store.list_data_files().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

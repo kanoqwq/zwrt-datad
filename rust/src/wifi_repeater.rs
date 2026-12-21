@@ -25,10 +25,12 @@ const STA_IFACE: &str = "zwrt_sta0";
 const LAN_BRIDGE: &str = "bridge0";
 const ROUTE_TABLE: &str = "108";
 const RULE_PREF_LAN: &str = "100";
+const RULE_PREF_CELL_DNS: &str = "102";
 const RULE_PREF_STA_SUBNET: &str = "105";
 const RULE_PREF_SPLIT: &str = "108";
 const RULE_PREF_BRIDGE: &str = "110";
 const RULE_PREF_LOCAL: &str = "115";
+const CELLULAR_RESOLV_PATH: &str = "/tmp/resolv.conf-ppp";
 const NAT_CHAIN: &str = "ZWRT_REPEATER_NAT";
 const FWD_CHAIN: &str = "ZWRT_REPEATER_FWD";
 const NAT6_CHAIN: &str = "ZWRT_REPEATER_NAT6";
@@ -1488,13 +1490,14 @@ fn clear_policy_routes() {
     let ip = ip_bin();
     for pref in [
         RULE_PREF_LAN,
+        RULE_PREF_CELL_DNS,
         RULE_PREF_STA_SUBNET,
         RULE_PREF_SPLIT,
         RULE_PREF_BRIDGE,
         RULE_PREF_LOCAL,
     ] {
-        // Delete any matching rule at this priority (up to 4 iterations for idempotency)
-        for _ in 0..4 {
+        // Delete any matching rule at this priority (up to 8 iterations for idempotency)
+        for _ in 0..8 {
             if Command::new(&ip)
                 .args(["rule", "del", "pref", pref])
                 .output()
@@ -1780,6 +1783,7 @@ struct AppliedRoute {
     block_v6: bool,
     route_mode: String,
     split_macs: Vec<String>,
+    cell_dns: Vec<String>,
     v6_gw: Option<String>,
     lan_v6_prefixes: Vec<String>,
 }
@@ -1820,6 +1824,14 @@ fn routing_intact(mode: &AppliedMode) -> bool {
             };
             if !has_rule {
                 return false;
+            }
+            if !only_selected && !r.cell_dns.is_empty() {
+                let has_cell_dns_rule = run_cmd(&ip, &["rule", "show", "pref", RULE_PREF_CELL_DNS])
+                    .map(|s| s.contains("lookup main"))
+                    .unwrap_or(false);
+                if !has_cell_dns_rule {
+                    return false;
+                }
             }
             if !r.split_macs.is_empty() {
                 let has_mangle = Command::new(&ipt)
@@ -2481,6 +2493,11 @@ impl Store {
             let route_mode = self.effective_route_mode();
             let only_selected = route_mode == MODE_ONLY_SELECTED_REPEATER;
             let split_macs = self.split_macs();
+            let cell_dns = if only_selected {
+                Vec::new()
+            } else {
+                read_cellular_dns_ips()
+            };
             let (v6_addr, v6_gw_raw) = if self.config.ipv6_enabled {
                 read_sta_ipv6()
             } else {
@@ -2501,6 +2518,7 @@ impl Store {
                 block_v6: self.config.block_cellular_ipv6,
                 route_mode: route_mode.to_owned(),
                 split_macs: split_macs.clone(),
+                cell_dns: cell_dns.clone(),
                 v6_gw: v6_gw.clone(),
                 lan_v6_prefixes: lan_v6_prefixes.clone(),
             });
@@ -2535,6 +2553,29 @@ impl Store {
                     &ip,
                     &["rule", "add", "pref", RULE_PREF_LAN, "to", &lan_cidr, "lookup", "main"],
                 );
+                // Keep router-local probes (such as OEM `zte_net_link_detect` querying
+                // carrier-only DNS servers like `prefer_dns_auto`) pinned to the cellular
+                // `main` table even when `pref 115 from all lookup 108` is active, so the
+                // carrier DNS never rejects cross-ISP upstream Wi-Fi queries and triggers
+                // false-positive datastall reboots.
+                for dns_ip in &cell_dns {
+                    let dst = format!("{dns_ip}/32");
+                    run_cmd_ignore(
+                        &ip,
+                        &[
+                            "rule",
+                            "add",
+                            "pref",
+                            RULE_PREF_CELL_DNS,
+                            "iif",
+                            "lo",
+                            "to",
+                            &dst,
+                            "lookup",
+                            "main",
+                        ],
+                    );
+                }
                 run_cmd_ignore(
                     &ip,
                     &[
@@ -2757,16 +2798,68 @@ impl Store {
     }
 }
 
+fn parse_resolv_ipv4(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("nameserver") else {
+            continue;
+        };
+        let Some(token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(ip) = token.parse::<Ipv4Addr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                let s = ip.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                    if out.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_cellular_dns_ips() -> Vec<String> {
+    let mut out = fs::read_to_string(CELLULAR_RESOLV_PATH)
+        .map(|text| parse_resolv_ipv4(&text))
+        .unwrap_or_default();
+    if out.is_empty() {
+        let bin = std::env::var("ZWRT_DATAD_U50_CFG_BIN")
+            .unwrap_or_else(|_| "/usr/bin/cfg".to_owned());
+        if Path::new(&bin).is_file() {
+            for key in ["prefer_dns_auto", "standby_dns_auto"] {
+                if let Ok(raw) = run_cmd(&bin, &["get", key]) {
+                    let trimmed = raw.trim();
+                    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                            let s = ip.to_string();
+                            if !out.contains(&s) {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn clear_policy_rules_only() {
     let ip = ip_bin();
     for pref in [
         RULE_PREF_LAN,
+        RULE_PREF_CELL_DNS,
         RULE_PREF_STA_SUBNET,
         RULE_PREF_SPLIT,
         RULE_PREF_BRIDGE,
         RULE_PREF_LOCAL,
     ] {
-        for _ in 0..4 {
+        for _ in 0..8 {
             if Command::new(&ip)
                 .args(["rule", "del", "pref", pref])
                 .output()
@@ -3148,6 +3241,22 @@ default via fe80::211:22ff:fe33:4512 proto ra metric 1024 expires 65532sec pref 
         assert_eq!(
             parse_sta_ipv6_gw(route_out).as_deref(),
             Some("fe80::211:22ff:fe33:4512")
+        );
+    }
+
+    #[test]
+    fn parses_cellular_resolv_ipv4_only() {
+        let sample = "\
+# generated by ppp
+nameserver 58.20.127.238
+nameserver 58.20.127.170
+nameserver 2408:8001:2000:0003::ffff
+nameserver 127.0.0.1
+nameserver 58.20.127.238
+";
+        assert_eq!(
+            parse_resolv_ipv4(sample),
+            vec!["58.20.127.238".to_owned(), "58.20.127.170".to_owned()]
         );
     }
 }
