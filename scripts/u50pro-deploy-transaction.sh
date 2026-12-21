@@ -179,12 +179,13 @@ if [ "$old_binary" = 1 ]; then
 fi
 # On stock U50 Pro firmware, firmware-ubi-mount.sh wipes /cache on boot if usage > 35%
 # and none of /cache/delta.bin, /cache/delta.package, or /cache/update.flg exists.
-# Create an empty /cache/delta.package guard when no FOTA download/auto-update is active.
-if [ -f /etc/initscripts/firmware-ubi-mount.sh ] && [ ! -e /cache/delta.package ] && [ ! -e /cache/delta.bin ]; then
-    dm_auto=$(cfg get dm_auto_download 2>/dev/null || true)
-    ota_state=$(cfg get ota_current_upgrade_state 2>/dev/null || true)
-    if [ "$dm_auto" != 1 ] && { [ -z "$ota_state" ] || [ "$ota_state" = fota_idle ]; }; then
-        mkdir -p /cache/restore 2>/dev/null || true
+# Force-disable dm_auto_download (blocks auto-OTA) and create an empty /cache/delta.package guard.
+if [ -f /etc/initscripts/firmware-ubi-mount.sh ] && [ ! -e /cache/delta.bin ]; then
+    if [ "$(cfg get dm_auto_download 2>/dev/null || true)" = 1 ]; then
+        cfg set dm_auto_download=0 2>/dev/null || true
+    fi
+    mkdir -p /cache/restore 2>/dev/null || true
+    if [ ! -e /cache/delta.package ]; then
         ( umask 022; : >> /cache/delta.package ) 2>/dev/null || true
     fi
 fi
