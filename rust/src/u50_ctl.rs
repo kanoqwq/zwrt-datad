@@ -2337,7 +2337,14 @@ impl Ctl {
                 "OEM LTE band write was accepted but readback did not match".into(),
             );
         }
-        Outcome::Ok(json!({"result":"success","bands":bands,"mask":mask,"verified":true}))
+        let applied = self.cycle_lpm_online().await;
+        Outcome::Ok(json!({
+            "result": "success",
+            "bands": bands,
+            "mask": mask,
+            "verified": true,
+            "applied_in_place": applied
+        }))
     }
 
     /// Clear the LTE band lock (mask "0"), matching the WebUI's deselect-all.
@@ -2392,7 +2399,14 @@ impl Ctl {
                 "OEM LTE band unlock was accepted but readback did not match".into(),
             );
         }
-        Outcome::Ok(json!({"result":"success","mode":"auto","bands":bands,"verified":true}))
+        let applied = self.cycle_lpm_online().await;
+        Outcome::Ok(json!({
+            "result": "success",
+            "mode": "auto",
+            "bands": bands,
+            "verified": true,
+            "applied_in_place": applied
+        }))
     }
 
     /// The U50 Pro firmware gates `BAND_SELECT` and the NR lock goforms behind
@@ -2479,10 +2493,52 @@ impl Ctl {
                 "OEM NR band write was accepted but readback did not match".into(),
             );
         }
+        let applied = self.cycle_lpm_online().await;
         if auto {
-            return Outcome::Ok(json!({"result":"success","mode":"auto","verified":true}));
+            return Outcome::Ok(json!({
+                "result": "success",
+                "mode": "auto",
+                "verified": true,
+                "applied_in_place": applied
+            }));
         }
-        Outcome::Ok(json!({"result":"success","bands":bands,"verified":true}))
+        Outcome::Ok(json!({
+            "result": "success",
+            "bands": bands,
+            "verified": true,
+            "applied_in_place": applied
+        }))
+    }
+
+    /// Cycle modem RF (`LOW_POWER` -> 1.5s -> `ONLINE`) via OEM
+    /// `WAN_OPERATE_MODE_SET` so band locks and freshly written cell locks
+    /// take effect immediately without rebooting Linux/Wi-Fi/UI. Always retries
+    /// returning to `ONLINE` so cellular is never left in LPM.
+    async fn cycle_lpm_online(&self) -> bool {
+        if self
+            .write(
+                "WAN_OPERATE_MODE_SET",
+                &[("operate_mode", "LOW_POWER".into())],
+            )
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for attempt in 0..3 {
+            if self
+                .write("WAN_OPERATE_MODE_SET", &[("operate_mode", "ONLINE".into())])
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        false
     }
 
     async fn cell_lock_lte(&self, params: &Value) -> Outcome {
@@ -2493,16 +2549,25 @@ impl Ctl {
             (Ok(pci), Ok(earfcn)) => (pci, earfcn),
             (Err(error), _) | (_, Err(error)) => return Outcome::Invalid(error),
         };
-        outcome_from(
-            self.write(
+        match self
+            .write(
                 "LTE_LOCK_CELL_SET",
                 &[
                     ("lte_pci_lock", pci.to_string()),
                     ("lte_earfcn_lock", earfcn.to_string()),
                 ],
             )
-            .await,
-        )
+            .await
+        {
+            Ok(mut value) => {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("applied_in_place".into(), json!(false));
+                    obj.insert("reboot_required".into(), json!(true));
+                }
+                Outcome::Ok(value)
+            }
+            Err(error) => Outcome::Failed(error),
+        }
     }
 
     async fn cell_lock_nr(&self, params: &Value) -> Outcome {
@@ -2522,13 +2587,22 @@ impl Ctl {
             Ok(None) => nr_scs(band),
             _ => return Outcome::Invalid("scs must be 15, 30, 60 or 120".into()),
         };
-        outcome_from(
-            self.write(
+        match self
+            .write(
                 "NR5G_LOCK_CELL_SET",
                 &[("nr5g_cell_lock", format!("{pci},{arfcn},{band},{scs}"))],
             )
-            .await,
-        )
+            .await
+        {
+            Ok(mut value) => {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("applied_in_place".into(), json!(false));
+                    obj.insert("reboot_required".into(), json!(true));
+                }
+                Outcome::Ok(value)
+            }
+            Err(error) => Outcome::Failed(error),
+        }
     }
 
     /// LTE: zero PCI/EARFCN; NR: the WebUI's `1,1,1,1` unlock value.
@@ -2549,7 +2623,12 @@ impl Ctl {
             )
             .await;
         match (lte, nr) {
-            (Ok(_), Ok(_)) => Outcome::Ok(json!({"lte":true,"nr":true})),
+            (Ok(_), Ok(_)) => Outcome::Ok(json!({
+                "lte": true,
+                "nr": true,
+                "applied_in_place": false,
+                "reboot_required": true
+            })),
             (Err(error), _) | (_, Err(error)) => Outcome::Failed(error),
         }
     }
