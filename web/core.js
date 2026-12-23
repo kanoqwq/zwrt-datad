@@ -37,6 +37,43 @@ export function parseJson(text) {
   return JSON.parse(output);
 }
 
+export function combineAbortSignals(signals) {
+  const active = signals.filter(Boolean);
+  if (active.length === 0) return { signal: undefined, cleanup: () => {} };
+  if (active.length === 1) return { signal: active[0], cleanup: () => {} };
+  if (
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.any === "function"
+  ) {
+    return { signal: AbortSignal.any(active), cleanup: () => {} };
+  }
+  const combined = new AbortController();
+  for (const s of active) {
+    if (s.aborted) {
+      combined.abort(s.reason);
+      return { signal: combined.signal, cleanup: () => {} };
+    }
+  }
+  const cleanups = [];
+  const cleanup = () => {
+    while (cleanups.length) cleanups.pop()();
+  };
+  for (const s of active) {
+    const onAbort = () => {
+      cleanup();
+      combined.abort(s.reason);
+    };
+    s.addEventListener("abort", onAbort, { once: true });
+    cleanups.push(() => s.removeEventListener("abort", onAbort));
+  }
+  return { signal: combined.signal, cleanup };
+}
+
+// Polyfill AbortSignal.any for older browsers / WebViews (Chrome <116, Safari <17.4, Firefox <124).
+if (typeof AbortSignal === "function" && typeof AbortSignal.any !== "function") {
+  AbortSignal.any = (signals) => combineAbortSignals(Array.from(signals)).signal;
+}
+
 export class Client {
   constructor(base, expired) {
     this.base = new URL("../", base);
@@ -70,9 +107,10 @@ export class Client {
     const controller = new AbortController(),
       generation = this.generation;
     this.controllers.add(controller);
-    const signal = options.signal
-      ? AbortSignal.any([options.signal, controller.signal])
-      : controller.signal;
+    const { signal, cleanup: cleanupSignal } = combineAbortSignals([
+      options.signal,
+      controller.signal,
+    ]);
     const timeout = options.stream
       ? null
       : setTimeout(
@@ -139,6 +177,7 @@ export class Client {
       return data;
     } finally {
       clearTimeout(timeout);
+      if (!options.stream) cleanupSignal();
       this.controllers.delete(controller);
     }
   }

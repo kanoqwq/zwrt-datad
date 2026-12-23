@@ -7,6 +7,7 @@ import {
   useId,
 } from "react";
 import { toast } from "../toasts.js";
+import { combineAbortSignals } from "../core.js";
 import { useServices } from "./ui.jsx";
 
 // A page owns its requests. A response from a disposed page cannot initialize a new form.
@@ -40,15 +41,21 @@ export function usePageApi() {
       },
       request: async (path, options = {}) => {
         check();
-        const result = await api.request(path, {
-          ...options,
-          signal: options.signal
-            ? AbortSignal.any([options.signal, scope.controller.signal])
-            : scope.controller.signal,
-        });
-        check();
-        if (path === "/state") observeSnapshot?.(result);
-        return result;
+        const { signal, cleanup } = combineAbortSignals([
+          options.signal,
+          scope.controller.signal,
+        ]);
+        try {
+          const result = await api.request(path, {
+            ...options,
+            signal,
+          });
+          check();
+          if (path === "/state") observeSnapshot?.(result);
+          return result;
+        } finally {
+          if (!options.stream) cleanup();
+        }
       },
       control: async (action, params = {}, options = {}) => {
         check();
