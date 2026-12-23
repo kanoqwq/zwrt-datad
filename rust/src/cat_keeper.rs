@@ -2330,16 +2330,27 @@ impl Store {
             .try_clone()
             .map_err(|e| format!("复制日志句柄失败: {e}"))?;
 
+        crate::u50_sys::apply_u50_runtime_stability_guards();
+
         let mut cmd = Command::new(&core);
         cmd.args(["-d", RUNTIME_DIR, "-f", RUNTIME_YAML])
-            .env("GOGC", "200")
-            .env("GOMEMLIMIT", "128MiB")
+            .env("GOGC", "100")
+            .env("GOMEMLIMIT", "96MiB")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
 
         let mut child = cmd.spawn().map_err(|e| format!("启动养猫核心失败: {e}"))?;
         let pid = child.id();
+        // Gently deprioritize the proxy on single-core SoCs so Wi-Fi/softirq/system daemons
+        // never starve under load, and bias OOM score toward reclaiming only the proxy process.
+        #[cfg(unix)]
+        {
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 6);
+            }
+            let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), b"500\n");
+        }
         let _ = atomic_write_file(Path::new(RUNTIME_PID), format!("{pid}\n").as_bytes(), 0o600);
 
         // Wait briefly to catch immediate config syntax errors before inserting firewall rules!

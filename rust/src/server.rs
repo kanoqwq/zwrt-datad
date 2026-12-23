@@ -545,6 +545,7 @@ impl App {
         ota.reconcile_install_result();
         let ota_view = ota.subscribe();
         let _ = crate::u50_sys::ensure_u50_cache_wipe_guard_on_boot(&data_dir);
+        crate::u50_sys::apply_u50_runtime_stability_guards();
         let app = Self {
             inner: Arc::new(Inner {
                 snapshot: RwLock::new(initial),

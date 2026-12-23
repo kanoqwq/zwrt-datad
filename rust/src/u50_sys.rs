@@ -893,6 +893,65 @@ fn ensure_cache_wipe_guard_in(
     }
 }
 
+/// Conservative runtime kernel memory & socket safety guards for U50 Pro.
+///
+/// Stock U50 Pro `/etc/initscripts/rcS-zte` sets `vm.panic_on_oom=2`, and stock
+/// `/etc/sysctl.d/sysctl.conf` mistakenly writes `net.ipv4.tcp_mem=1048576 1048576 1048576`
+/// (1M *pages* = 4 GiB on a 691 MiB device!) plus 1 MiB default per-socket
+/// `rmem_default`/`wmem_default` with only 3.3 MiB `vm.min_free_kbytes`.
+/// Under concurrent Wi-Fi repeater + proxy stress tests, unbounded kernel socket
+/// buffers can exhaust RAM and trigger an instant kernel panic reboot.
+///
+/// This helper only corrects those broken/unsafe values in `/proc/sys` without
+/// touching rootfs or reducing `rmem_max`/`wmem_max` peak throughput limits.
+pub fn apply_u50_runtime_stability_guards() {
+    if !Path::new("/etc/initscripts/rcS-zte").is_file() {
+        return;
+    }
+    apply_u50_runtime_stability_guards_in(Path::new("/proc/sys"));
+}
+
+fn apply_u50_runtime_stability_guards_in(proc_sys: &Path) {
+    // 1. Disable instant kernel panic on OOM (2 -> 0) so extreme bursts never hard-reboot the SoC.
+    let panic_on_oom = proc_sys.join("vm/panic_on_oom");
+    if let Ok(raw) = fs::read_to_string(&panic_on_oom)
+        && raw.trim() != "0"
+    {
+        let _ = fs::write(&panic_on_oom, b"0\n");
+    }
+
+    // 2. Keep a modest 10 MiB atomic reserve for concurrent AP+STA Wi-Fi DMA/SKB allocations.
+    let min_free = proc_sys.join("vm/min_free_kbytes");
+    if let Ok(raw) = fs::read_to_string(&min_free)
+        && raw.trim().parse::<u64>().is_ok_and(|v| v < 10_240)
+    {
+        let _ = fs::write(&min_free, b"10240\n");
+    }
+
+    // 3. Fix stock 4 GiB `tcp_mem` typo (pages > 65536 = 256 MiB) to 64/85/128 MiB
+    //    matching the kernel's own `udp_mem` sizing on 691 MiB RAM.
+    let tcp_mem = proc_sys.join("net/ipv4/tcp_mem");
+    if let Ok(raw) = fs::read_to_string(&tcp_mem)
+        && raw
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<u64>().ok())
+            .is_some_and(|low_pages| low_pages > 65_536)
+    {
+        let _ = fs::write(&tcp_mem, b"16384 21845 32768\n");
+    }
+
+    // 4. Lower default per-socket buffer from 1 MiB to 256 KiB (leaving rmem_max/wmem_max at 1 MiB).
+    for rel in ["net/core/rmem_default", "net/core/wmem_default"] {
+        let path = proc_sys.join(rel);
+        if let Ok(raw) = fs::read_to_string(&path)
+            && raw.trim().parse::<u64>().is_ok_and(|v| v > 262_144)
+        {
+            let _ = fs::write(&path, b"262144\n");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,5 +1444,48 @@ cac_time_left_seconds=N/A
         let err = check_storage_headroom_with_free(9 * mib, 2 * mib, 0).unwrap_err();
         assert!(err.contains("预留 8 MB 安全余量"));
         assert!(err.contains("防止存储写满"));
+    }
+
+    #[test]
+    fn runtime_stability_guards_fix_broken_stock_sysctls_conservatively() {
+        let dir = std::env::temp_dir().join(format!(
+            "u50-sys-stability-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("vm")).unwrap();
+        fs::create_dir_all(dir.join("net/ipv4")).unwrap();
+        fs::create_dir_all(dir.join("net/core")).unwrap();
+
+        fs::write(dir.join("vm/panic_on_oom"), "2\n").unwrap();
+        fs::write(dir.join("vm/min_free_kbytes"), "3364\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_mem"), "1048576\t1048576\t1048576\n").unwrap();
+        fs::write(dir.join("net/core/rmem_default"), "1048576\n").unwrap();
+        fs::write(dir.join("net/core/wmem_default"), "1048576\n").unwrap();
+
+        apply_u50_runtime_stability_guards_in(&dir);
+
+        assert_eq!(fs::read_to_string(dir.join("vm/panic_on_oom")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(dir.join("vm/min_free_kbytes")).unwrap().trim(), "10240");
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_mem")).unwrap().trim(),
+            "16384 21845 32768"
+        );
+        assert_eq!(fs::read_to_string(dir.join("net/core/rmem_default")).unwrap().trim(), "262144");
+        assert_eq!(fs::read_to_string(dir.join("net/core/wmem_default")).unwrap().trim(), "262144");
+
+        // Already-sane custom values are left untouched
+        fs::write(dir.join("vm/min_free_kbytes"), "16384\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_mem"), "12288 16384 24576\n").unwrap();
+        fs::write(dir.join("net/core/rmem_default"), "131072\n").unwrap();
+        apply_u50_runtime_stability_guards_in(&dir);
+        assert_eq!(fs::read_to_string(dir.join("vm/min_free_kbytes")).unwrap().trim(), "16384");
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_mem")).unwrap().trim(),
+            "12288 16384 24576"
+        );
+        assert_eq!(fs::read_to_string(dir.join("net/core/rmem_default")).unwrap().trim(), "131072");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
