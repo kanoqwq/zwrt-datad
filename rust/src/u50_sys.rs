@@ -953,8 +953,8 @@ fn apply_u50_runtime_stability_guards_in(proc_sys: &Path) {
         }
     }
 
-    // 5. Shorten NAPI softirq burst window on single-core CPU0 (20ms -> 2ms, 300 -> 128 pkts)
-    //    while preserving dev_weight=64 so direct SFE forwarding retains 450+ Mbps peak speed.
+    // 5. Shorten NAPI softirq burst window on single-core CPU0 (20ms -> 2ms, 300 -> 96 pkts,
+    //    dev_weight 64 -> 48) so softirq yields earlier to Modem IPC without hurting SFE forwarding.
     let budget_usecs = proc_sys.join("net/core/netdev_budget_usecs");
     if let Ok(raw) = fs::read_to_string(&budget_usecs)
         && raw.trim().parse::<u64>().is_ok_and(|v| v > 2_000)
@@ -963,18 +963,70 @@ fn apply_u50_runtime_stability_guards_in(proc_sys: &Path) {
     }
     let budget = proc_sys.join("net/core/netdev_budget");
     if let Ok(raw) = fs::read_to_string(&budget)
-        && raw.trim().parse::<u64>().is_ok_and(|v| v > 128)
+        && raw.trim().parse::<u64>().is_ok_and(|v| v > 96)
     {
-        let _ = fs::write(&budget, b"128\n");
+        let _ = fs::write(&budget, b"96\n");
+    }
+    let dev_weight = proc_sys.join("net/core/dev_weight");
+    if let Ok(raw) = fs::read_to_string(&dev_weight)
+        && raw.trim().parse::<u64>().is_ok_and(|v| v > 48)
+    {
+        let _ = fs::write(&dev_weight, b"48\n");
+    }
+
+    // 6. Bound local TCP socket windows & unsent-queue pacing so 60-70 concurrent local proxy
+    //    connections cannot hoard 50 MiB of SKBs and lock single-core CPU0 in 90%+ NET_RX softirq.
+    //    Direct L3/SFE forwarded repeater traffic does not terminate local TCP sockets and stays at
+    //    full 450+ Mbps line rate.
+    let tcp_rmem = proc_sys.join("net/ipv4/tcp_rmem");
+    if let Ok(raw) = fs::read_to_string(&tcp_rmem)
+        && raw
+            .split_whitespace()
+            .nth(2)
+            .and_then(|t| t.parse::<u64>().ok())
+            .is_some_and(|max_bytes| max_bytes > 393_216)
+    {
+        let _ = fs::write(&tcp_rmem, b"4096 87380 393216\n");
+    }
+    let tcp_wmem = proc_sys.join("net/ipv4/tcp_wmem");
+    if let Ok(raw) = fs::read_to_string(&tcp_wmem)
+        && raw
+            .split_whitespace()
+            .nth(2)
+            .and_then(|t| t.parse::<u64>().ok())
+            .is_some_and(|max_bytes| max_bytes > 393_216)
+    {
+        let _ = fs::write(&tcp_wmem, b"4096 65536 393216\n");
+    }
+    let limit_out = proc_sys.join("net/ipv4/tcp_limit_output_bytes");
+    if let Ok(raw) = fs::read_to_string(&limit_out)
+        && raw.trim().parse::<u64>().is_ok_and(|v| v > 196_608)
+    {
+        let _ = fs::write(&limit_out, b"196608\n");
+    }
+    let notsent_lowat = proc_sys.join("net/ipv4/tcp_notsent_lowat");
+    if let Ok(raw) = fs::read_to_string(&notsent_lowat)
+        && raw.trim().parse::<u64>().is_ok_and(|v| v > 98_304)
+    {
+        let _ = fs::write(&notsent_lowat, b"98304\n");
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn target_modem_ipc_nice(comm: &str) -> Option<i32> {
     match comm {
         "glink_modem" | "qrtr_rx" | "qrtr_ns" => Some(-15),
-        "qrtr-ns" | "netmgrd" | "ipacm" => Some(-10),
-        _ if comm.starts_with("QCMAP_Connectio") => Some(-10),
+        // Keep userspace Modem/cellular IPC daemons at -12: strictly above DevUI (-10/-3)
+        // so DevUI retains full sleep/Wi-Fi wakeup responsiveness without preempting Modem DS.
+        "qrtr-ns" | "netmgrd" | "ipacm" => Some(-12),
+        _ if comm.starts_with("QCMAP_Connectio")
+            || comm.starts_with("zte_topsw_mdm")
+            || comm.starts_with("zte_topsw_data")
+            || comm.starts_with("zte_topsw_wan")
+            || comm.starts_with("zte_topsw_mc") =>
+        {
+            Some(-12)
+        }
         _ => None,
     }
 }
@@ -1639,6 +1691,11 @@ cac_time_left_seconds=N/A
         fs::write(dir.join("net/core/wmem_default"), "1048576\n").unwrap();
         fs::write(dir.join("net/core/netdev_budget_usecs"), "20000\n").unwrap();
         fs::write(dir.join("net/core/netdev_budget"), "300\n").unwrap();
+        fs::write(dir.join("net/core/dev_weight"), "64\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_rmem"), "4096\t87380\t1048576\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_wmem"), "4096\t65536\t1048576\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_limit_output_bytes"), "1048576\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_notsent_lowat"), "4294967295\n").unwrap();
 
         apply_u50_runtime_stability_guards_in(&dir);
 
@@ -1654,7 +1711,24 @@ cac_time_left_seconds=N/A
             fs::read_to_string(dir.join("net/core/netdev_budget_usecs")).unwrap().trim(),
             "2000"
         );
-        assert_eq!(fs::read_to_string(dir.join("net/core/netdev_budget")).unwrap().trim(), "128");
+        assert_eq!(fs::read_to_string(dir.join("net/core/netdev_budget")).unwrap().trim(), "96");
+        assert_eq!(fs::read_to_string(dir.join("net/core/dev_weight")).unwrap().trim(), "48");
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_rmem")).unwrap().trim(),
+            "4096 87380 393216"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_wmem")).unwrap().trim(),
+            "4096 65536 393216"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_limit_output_bytes")).unwrap().trim(),
+            "196608"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_notsent_lowat")).unwrap().trim(),
+            "98304"
+        );
 
         // Already-sane custom values are left untouched
         fs::write(dir.join("vm/min_free_kbytes"), "16384\n").unwrap();
@@ -1662,6 +1736,9 @@ cac_time_left_seconds=N/A
         fs::write(dir.join("net/core/rmem_default"), "131072\n").unwrap();
         fs::write(dir.join("net/core/netdev_budget_usecs"), "1000\n").unwrap();
         fs::write(dir.join("net/core/netdev_budget"), "64\n").unwrap();
+        fs::write(dir.join("net/core/dev_weight"), "32\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_rmem"), "4096 65536 262144\n").unwrap();
+        fs::write(dir.join("net/ipv4/tcp_notsent_lowat"), "65536\n").unwrap();
         apply_u50_runtime_stability_guards_in(&dir);
         assert_eq!(fs::read_to_string(dir.join("vm/min_free_kbytes")).unwrap().trim(), "16384");
         assert_eq!(
@@ -1674,6 +1751,23 @@ cac_time_left_seconds=N/A
             "1000"
         );
         assert_eq!(fs::read_to_string(dir.join("net/core/netdev_budget")).unwrap().trim(), "64");
+        assert_eq!(fs::read_to_string(dir.join("net/core/dev_weight")).unwrap().trim(), "32");
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_rmem")).unwrap().trim(),
+            "4096 65536 262144"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("net/ipv4/tcp_notsent_lowat")).unwrap().trim(),
+            "65536"
+        );
+
+        assert_eq!(target_modem_ipc_nice("glink_modem"), Some(-15));
+        assert_eq!(target_modem_ipc_nice("qrtr_rx"), Some(-15));
+        assert_eq!(target_modem_ipc_nice("netmgrd"), Some(-12));
+        assert_eq!(target_modem_ipc_nice("QCMAP_Connectio"), Some(-12));
+        assert_eq!(target_modem_ipc_nice("zte_topsw_data_"), Some(-12));
+        assert_eq!(target_modem_ipc_nice("zte_topsw_mdm"), Some(-12));
+        assert_eq!(target_modem_ipc_nice("zwrt-devui-u50p"), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

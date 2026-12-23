@@ -2339,13 +2339,15 @@ impl Store {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
-        // Set nice=+6 before exec so every Go runtime/worker thread inherits it from birth.
+        // Set nice=+2 before exec so every Go runtime/worker thread inherits it from birth:
+        // stays below normal services (0), DevUI (-10/-3), and Modem IPC (-12/-15) without
+        // starving proxy throughput under contention.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             unsafe {
                 cmd.pre_exec(|| {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 6);
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 2);
                     Ok(())
                 });
             }

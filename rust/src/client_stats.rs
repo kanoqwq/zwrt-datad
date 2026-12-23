@@ -27,7 +27,8 @@ const MAX_SPEED_WINDOW_SECS: f64 = 30.0;
 /// Throttle live hostapd polls and skip them completely while `wlan0` is busy.
 const WIFI_CACHE_TTL: Duration = Duration::from_millis(5000);
 const BAND_CACHE_TTL: Duration = Duration::from_secs(60);
-const WLAN_BUSY_BYTES_PER_SEC: u64 = 4 * 1024 * 1024; // 4 MiB/s (~32 Mbps)
+const WLAN_BUSY_BYTES_PER_SEC: u64 = 1024 * 1024; // 1 MiB/s (~8 Mbps)
+const CPU_BUSY_PCT: u64 = 75;
 const WLAN_RATE_MAX_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default)]
@@ -149,34 +150,103 @@ struct WifiCache {
     stations: BTreeMap<String, StationSample>,
     stations_at: Option<Instant>,
     bands: BTreeMap<String, (String, Instant)>,
-    wlan_bytes_sample: Option<(u64, Instant)>,
-    wlan_bytes_per_sec: u64,
+    /// `(wlan0_tx_bytes = client_dl, wlan0_rx_bytes = client_ul, sample_time)`
+    wlan_bytes_sample: Option<(u64, u64, Instant)>,
+    wlan_dl_bps: u64,
+    wlan_ul_bps: u64,
     wlan_rate_at: Option<Instant>,
+    cpu_sample: Option<(u64, u64, Instant)>,
+    cpu_busy_pct: u64,
+    cpu_rate_at: Option<Instant>,
 }
 
-impl WifiCache {
-    fn observe_wlan_bytes(&mut self, total_bytes: u64, now: Instant) -> bool {
-        if let Some((prev_bytes, prev_at)) = self.wlan_bytes_sample {
-            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
-            if dt >= MIN_SPEED_WINDOW_SECS {
-                let delta = total_bytes.saturating_sub(prev_bytes);
-                self.wlan_bytes_per_sec = (delta as f64 / dt) as u64;
-                self.wlan_rate_at = Some(now);
-                self.wlan_bytes_sample = Some((total_bytes, now));
-            }
-        } else {
-            self.wlan_bytes_sample = Some((total_bytes, now));
-        }
-        self.wlan_rate_at
-            .is_some_and(|at| now.saturating_duration_since(at) <= WLAN_RATE_MAX_AGE)
-            && self.wlan_bytes_per_sec >= WLAN_BUSY_BYTES_PER_SEC
+fn counter_delta(prev: u64, curr: u64) -> u64 {
+    if curr >= prev {
+        curr - prev
+    } else if prev <= u32::MAX as u64 && curr <= u32::MAX as u64 {
+        // 32-bit kernel netdev statistics wrap every 4 GiB on ARMv7.
+        ((u32::MAX as u64) - prev) + 1 + curr
+    } else {
+        curr
     }
 }
 
-fn read_wlan0_total_bytes() -> Option<u64> {
-    let rx = read_u64("/sys/class/net/wlan0/statistics/rx_bytes")?;
+impl WifiCache {
+    fn observe_wlan_counters(
+        &mut self,
+        ap_tx_bytes: u64,
+        ap_rx_bytes: u64,
+        now: Instant,
+    ) -> (bool, Option<(u64, u64)>) {
+        if let Some((prev_tx, prev_rx, prev_at)) = self.wlan_bytes_sample {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt >= MIN_SPEED_WINDOW_SECS {
+                let d_dl = counter_delta(prev_tx, ap_tx_bytes);
+                let d_ul = counter_delta(prev_rx, ap_rx_bytes);
+                self.wlan_dl_bps = (d_dl as f64 / dt).round() as u64;
+                self.wlan_ul_bps = (d_ul as f64 / dt).round() as u64;
+                self.wlan_rate_at = Some(now);
+                self.wlan_bytes_sample = Some((ap_tx_bytes, ap_rx_bytes, now));
+            }
+        } else {
+            self.wlan_bytes_sample = Some((ap_tx_bytes, ap_rx_bytes, now));
+        }
+        let fresh = self
+            .wlan_rate_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= WLAN_RATE_MAX_AGE);
+        if fresh {
+            let total_bps = self.wlan_dl_bps.saturating_add(self.wlan_ul_bps);
+            (
+                total_bps >= WLAN_BUSY_BYTES_PER_SEC,
+                Some((self.wlan_dl_bps, self.wlan_ul_bps)),
+            )
+        } else {
+            (false, None)
+        }
+    }
+
+    fn observe_cpu_jiffies(&mut self, total: u64, idle: u64, now: Instant) -> bool {
+        if let Some((prev_total, prev_idle, prev_at)) = self.cpu_sample {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt >= MIN_SPEED_WINDOW_SECS {
+                let dtot = total.saturating_sub(prev_total);
+                let didle = idle.saturating_sub(prev_idle);
+                if dtot > 0 {
+                    let busy = dtot.saturating_sub(didle);
+                    self.cpu_busy_pct = busy.saturating_mul(100) / dtot;
+                    self.cpu_rate_at = Some(now);
+                }
+                self.cpu_sample = Some((total, idle, now));
+            }
+        } else {
+            self.cpu_sample = Some((total, idle, now));
+        }
+        self.cpu_rate_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= WLAN_RATE_MAX_AGE)
+            && self.cpu_busy_pct >= CPU_BUSY_PCT
+    }
+}
+
+fn read_wlan0_counters() -> Option<(u64, u64)> {
     let tx = read_u64("/sys/class/net/wlan0/statistics/tx_bytes")?;
-    Some(rx.saturating_add(tx))
+    let rx = read_u64("/sys/class/net/wlan0/statistics/rx_bytes")?;
+    Some((tx, rx))
+}
+
+fn read_cpu_total_and_idle() -> Option<(u64, u64)> {
+    let text = fs::read_to_string(at("/proc/stat")).ok()?;
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+    let total = vals.into_iter().fold(0u64, u64::saturating_add);
+    Some((total, idle))
 }
 
 static TRACKER: OnceLock<Mutex<Tracker>> = OnceLock::new();
@@ -407,28 +477,37 @@ pub fn read_wifi_stations() -> BTreeMap<String, StationSample> {
 /// at most once per `WIFI_CACHE_TTL`, and skips polling completely while `wlan0`
 /// is carrying heavy throughput (`>= WLAN_BUSY_BYTES_PER_SEC`) so QCA `wlan.ko`
 /// never stalls the datapath at `nice -20`.
-fn read_wifi_stations_cached(allow_poll: bool) -> (BTreeMap<String, StationSample>, bool) {
+fn read_wifi_stations_cached(
+    allow_poll: bool,
+) -> (BTreeMap<String, StationSample>, bool, Option<(u64, u64)>) {
     let now = Instant::now();
-    let wlan_bytes = read_wlan0_total_bytes();
+    let wlan_counters = read_wlan0_counters();
+    let cpu_jiffies = read_cpu_total_and_idle();
+    let live_wlan_speeds;
     {
         let mut guard = wifi_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let wlan_busy = wlan_bytes
-            .map(|total| guard.observe_wlan_bytes(total, now))
+        let (wlan_busy, speeds) = wlan_counters
+            .map(|(tx, rx)| guard.observe_wlan_counters(tx, rx, now))
+            .unwrap_or((false, None));
+        live_wlan_speeds = speeds;
+        let cpu_busy = cpu_jiffies
+            .map(|(total, idle)| guard.observe_cpu_jiffies(total, idle, now))
             .unwrap_or(false);
         if !allow_poll
             || wlan_busy
+            || cpu_busy
             || guard
                 .stations_at
                 .is_some_and(|at| now.saturating_duration_since(at) < WIFI_CACHE_TTL)
         {
-            return (guard.stations.clone(), false);
+            return (guard.stations.clone(), false, live_wlan_speeds);
         }
     }
     let fresh = read_wifi_stations();
     let mut guard = wifi_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.stations = fresh.clone();
     guard.stations_at = Some(Instant::now());
-    (fresh, true)
+    (fresh, true, live_wlan_speeds)
 }
 
 fn read_usb_counters() -> Option<UsbCounters> {
@@ -453,6 +532,7 @@ fn apply_metrics(
     list: &mut [Value],
     wifi: &BTreeMap<String, StationSample>,
     wifi_fresh: bool,
+    wlan_live_speeds: Option<(u64, u64)>,
     usb: Option<UsbCounters>,
     tracker: &mut Tracker,
     now: Instant,
@@ -466,6 +546,21 @@ fn apply_metrics(
                 .is_some_and(|mac| is_usb_candidate(item, wifi, &mac))
         })
         .count();
+    let wifi_count = list
+        .iter()
+        .filter(|item| {
+            item.get("mac")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|mac| !is_usb_candidate(item, wifi, &mac))
+        })
+        .count();
+    // When hostapd STA-FIRST is skipped during high throughput / high CPU, fall back
+    // to zero-cost `/sys/class/net/wlan0/statistics` live speed if there is a single
+    // Wi-Fi client (same attribution rule as single-client USB RNDIS below).
+    let single_wifi_live = (!wifi_fresh && wifi_count == 1)
+        .then_some(wlan_live_speeds)
+        .flatten();
 
     for item in list.iter_mut() {
         let Some(obj) = item.as_object_mut() else {
@@ -481,7 +576,7 @@ fn apply_metrics(
         };
 
         if let Some(sta) = wifi.get(&mac) {
-            let (total_rx, total_tx, rx_speed, tx_speed) = if wifi_fresh {
+            let (total_rx, total_tx, mut rx_speed, mut tx_speed) = if wifi_fresh {
                 let (rx, tx, rxs, txs, _) =
                     tracker.observe(&mac, sta.rx_bytes, sta.tx_bytes, now, false);
                 (rx, tx, rxs, txs)
@@ -490,6 +585,10 @@ fn apply_metrics(
             } else {
                 (sta.rx_bytes, sta.tx_bytes, 0, 0)
             };
+            if let Some((dl_bps, ul_bps)) = single_wifi_live {
+                rx_speed = dl_bps;
+                tx_speed = ul_bps;
+            }
             insert_common(obj, "wifi", &sta.iface, &sta.band, total_rx, total_tx, rx_speed, tx_speed);
             if let Some(secs) = sta.connected_time {
                 obj.insert("connected_time".into(), json!(secs));
@@ -506,9 +605,15 @@ fn apply_metrics(
             if let Some(dbm) = sta.signal {
                 obj.insert("signal".into(), json!(dbm));
             }
-        } else if let Some(u) = usb
-            && obj.get("conn").and_then(Value::as_str) != Some("wifi")
-        {
+        } else if obj.get("conn").and_then(Value::as_str) == Some("wifi") {
+            if let Some((dl_bps, ul_bps)) = single_wifi_live {
+                let (total_rx, total_tx) = tracker
+                    .snapshot(&mac)
+                    .map(|(rx, tx, _, _)| (rx, tx))
+                    .unwrap_or((0, 0));
+                insert_common(obj, "wifi", "wlan0", "", total_rx, total_tx, dl_bps, ul_bps);
+            }
+        } else if let Some(u) = usb {
             obj.insert("conn".into(), json!("usb"));
             obj.insert("iface".into(), json!("rndis0"));
             obj.insert("band".into(), json!("USB"));
@@ -580,11 +685,19 @@ fn enrich_impl(clients: &mut Value, allow_wifi_poll: bool) {
     if list.is_empty() {
         return;
     }
-    let (wifi, wifi_fresh) = read_wifi_stations_cached(allow_wifi_poll);
+    let (wifi, wifi_fresh, wlan_live_speeds) = read_wifi_stations_cached(allow_wifi_poll);
     let usb = read_usb_counters();
-    if !wifi.is_empty() || usb.is_some() {
+    if !wifi.is_empty() || usb.is_some() || wlan_live_speeds.is_some() {
         let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
-        apply_metrics(list, &wifi, wifi_fresh, usb, &mut guard, Instant::now());
+        apply_metrics(
+            list,
+            &wifi,
+            wifi_fresh,
+            wlan_live_speeds,
+            usb,
+            &mut guard,
+            Instant::now(),
+        );
     }
     sort_clients_stable(list);
 }
@@ -690,7 +803,7 @@ connected_time=34
         });
         let mut trk = Tracker::default();
         let t0 = Instant::now();
-        apply_metrics(&mut list, &wifi, true, usb, &mut trk, t0);
+        apply_metrics(&mut list, &wifi, true, None, usb, &mut trk, t0);
         assert_eq!(list[0]["conn"], "wifi");
         assert_eq!(list[0]["band"], "5G");
         assert_eq!(list[0]["rx_bytes"], 500_000);
@@ -700,16 +813,34 @@ connected_time=34
         assert_eq!(list[1]["rx_bytes"], 200_000);
         assert_eq!(list[1]["stats_available"], true);
 
-        // Cold Wi-Fi cache must not misclassify an explicitly tagged Wi-Fi client as USB.
+        // Cold Wi-Fi cache without live sysfs speeds must not misclassify an explicitly tagged Wi-Fi client as USB.
         let mut cold = vec![
             json!({"name": "Phone", "ip": "192.168.0.180", "mac": "3e:dd:93:89:92:27", "conn": "wifi"}),
             json!({"name": "PC", "ip": "192.168.0.252", "mac": "b8:d4:bc:0c:35:23", "conn": "usb"}),
         ];
-        apply_metrics(&mut cold, &BTreeMap::new(), false, usb, &mut trk, t0);
+        apply_metrics(&mut cold, &BTreeMap::new(), false, None, usb, &mut trk, t0);
         assert_eq!(cold[0]["conn"], "wifi");
         assert!(cold[0].get("stats_available").is_none());
         assert_eq!(cold[1]["conn"], "usb");
         assert_eq!(cold[1]["stats_available"], true);
+
+        // Single Wi-Fi client during busy skip gets live wlan0 sysfs speed without hostapd STA-FIRST.
+        let mut busy_single = vec![
+            json!({"name": "Phone", "ip": "192.168.0.180", "mac": "3e:dd:93:89:92:27", "conn": "wifi"}),
+            json!({"name": "PC", "ip": "192.168.0.252", "mac": "b8:d4:bc:0c:35:23", "conn": "usb"}),
+        ];
+        apply_metrics(
+            &mut busy_single,
+            &wifi,
+            false,
+            Some((9_500_000, 350_000)),
+            usb,
+            &mut trk,
+            t0,
+        );
+        assert_eq!(busy_single[0]["rx_speed"], 9_500_000);
+        assert_eq!(busy_single[0]["tx_speed"], 350_000);
+        assert_eq!(busy_single[0]["stats_available"], true);
     }
 
     #[test]
@@ -717,18 +848,38 @@ connected_time=34
         let mut cache = WifiCache::default();
         let t0 = Instant::now();
         // First sample seeds baseline without reporting busy.
-        assert!(!cache.observe_wlan_bytes(1_000_000, t0));
-        // 1s later: +2 MiB/s -> below 4 MiB/s threshold.
+        assert_eq!(cache.observe_wlan_counters(1_000_000, 100_000, t0), (false, None));
+        // 1s later: +500 KiB/s DL, +50 KiB/s UL -> below 1 MiB/s threshold.
         let t1 = t0 + Duration::from_secs(1);
-        assert!(!cache.observe_wlan_bytes(3_000_000, t1));
-        // 1s later: +20 MiB/s -> busy, must suppress blocking hostapd STA-FIRST.
+        assert_eq!(
+            cache.observe_wlan_counters(1_500_000, 150_000, t1),
+            (false, Some((500_000, 50_000)))
+        );
+        // 1s later: +2 MiB/s DL -> busy, must suppress blocking hostapd STA-FIRST.
         let t2 = t1 + Duration::from_secs(1);
-        assert!(cache.observe_wlan_bytes(23_000_000, t2));
+        assert_eq!(
+            cache.observe_wlan_counters(3_600_000, 250_000, t2),
+            (true, Some((2_100_000, 100_000)))
+        );
         // 100ms later (within MIN_SPEED_WINDOW_SECS): stays busy from fresh rate.
         let t2b = t2 + Duration::from_millis(100);
-        assert!(cache.observe_wlan_bytes(25_000_000, t2b));
+        assert_eq!(
+            cache.observe_wlan_counters(3_800_000, 260_000, t2b),
+            (true, Some((2_100_000, 100_000)))
+        );
         // 1s later: +500 KiB/s -> idle again, polling resumes.
         let t3 = t2 + Duration::from_secs(1);
-        assert!(!cache.observe_wlan_bytes(23_500_000, t3));
+        assert_eq!(
+            cache.observe_wlan_counters(4_100_000, 300_000, t3),
+            (false, Some((500_000, 50_000)))
+        );
+        // 32-bit netdev counter wrap (4 GiB boundary) computes accurate delta.
+        assert_eq!(counter_delta(u32::MAX as u64 - 999, 1000), 2000);
+
+        // CPU busy guard suppresses STA-FIRST when single-core CPU >= 75% even at low wlan0 rate.
+        assert!(!cache.observe_cpu_jiffies(1000, 500, t0));
+        assert!(!cache.observe_cpu_jiffies(1100, 560, t1)); // 40% busy -> idle
+        assert!(cache.observe_cpu_jiffies(1200, 570, t2)); // 90% busy -> suppress
+        assert!(!cache.observe_cpu_jiffies(1300, 650, t3)); // 20% busy -> resume
     }
 }
