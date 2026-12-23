@@ -909,6 +909,8 @@ pub fn apply_u50_runtime_stability_guards() {
         return;
     }
     apply_u50_runtime_stability_guards_in(Path::new("/proc/sys"));
+    apply_u50_modem_ipc_priority_guards();
+    apply_u50_wifi_qdisc_guards();
 }
 
 fn apply_u50_runtime_stability_guards_in(proc_sys: &Path) {
@@ -948,6 +950,179 @@ fn apply_u50_runtime_stability_guards_in(proc_sys: &Path) {
             && raw.trim().parse::<u64>().is_ok_and(|v| v > 262_144)
         {
             let _ = fs::write(&path, b"262144\n");
+        }
+    }
+
+    // 5. Shorten NAPI softirq burst window on single-core CPU0 (20ms -> 2ms, 300 -> 128 pkts)
+    //    while preserving dev_weight=64 so direct SFE forwarding retains 450+ Mbps peak speed.
+    let budget_usecs = proc_sys.join("net/core/netdev_budget_usecs");
+    if let Ok(raw) = fs::read_to_string(&budget_usecs)
+        && raw.trim().parse::<u64>().is_ok_and(|v| v > 2_000)
+    {
+        let _ = fs::write(&budget_usecs, b"2000\n");
+    }
+    let budget = proc_sys.join("net/core/netdev_budget");
+    if let Ok(raw) = fs::read_to_string(&budget)
+        && raw.trim().parse::<u64>().is_ok_and(|v| v > 128)
+    {
+        let _ = fs::write(&budget, b"128\n");
+    }
+}
+
+#[cfg(unix)]
+fn target_modem_ipc_nice(comm: &str) -> Option<i32> {
+    match comm {
+        "glink_modem" | "qrtr_rx" | "qrtr_ns" => Some(-15),
+        "qrtr-ns" | "netmgrd" | "ipacm" => Some(-10),
+        _ if comm.starts_with("QCMAP_Connectio") => Some(-10),
+        _ => None,
+    }
+}
+
+/// Elevate Linux-side Modem GLINK/QRTR/DS IPC threads above `ksoftirqd/0` (nice 0)
+/// so sustained Wi-Fi forwarding never starves 5G Modem QMI/DS handshakes.
+/// Zero idle overhead: these threads sleep until a Modem IPC event arrives.
+#[cfg(unix)]
+fn apply_u50_modem_ipc_priority_guards() {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(comm_raw) = fs::read_to_string(proc_dir.join("comm")) else {
+            continue;
+        };
+        let Some(target) = target_modem_ipc_nice(comm_raw.trim()) else {
+            continue;
+        };
+        let task_dir = proc_dir.join("task");
+        let Ok(tasks) = fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let tname = task.file_name();
+            let Some(tid) = tname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            unsafe {
+                let cur = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
+                if cur > target {
+                    libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, target);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_u50_modem_ipc_priority_guards() {}
+
+/// Cap stock Wi-Fi TX qdisc bufferbloat on U50 Pro (`wlan0`, `zwrt_sta0`).
+///
+/// Stock U50 Pro leaves `txqueuelen=3000` and `fq_codel limit 10240p memory_limit 32Mb`
+/// across 5 hardware queues per Wi-Fi interface (up to 160 MiB/iface). Under high-rate
+/// Wi-Fi repeater stress, a brief airtime or driver stall piles up 30+ MiB of unreclaimable
+/// kernel SKBs and traps single-core CPU0 in a 95%+ softirq livelock that starves Modem DS.
+/// Capping to `txqueuelen=512` and `fq_codel limit 512 memory_limit 2Mb` keeps >6x BDP
+/// headroom for 500 Mbps links while stopping SKB/softirq storms completely.
+pub fn apply_u50_wifi_qdisc_guards() {
+    if !Path::new("/etc/initscripts/rcS-zte").is_file() {
+        return;
+    }
+    let ip = ["/sbin/ip", "/usr/sbin/ip", "/bin/ip"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or("ip");
+    let tc = ["/sbin/tc", "/usr/sbin/tc", "/bin/tc"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or("tc");
+
+    for dev in ["wlan0", "zwrt_sta0"] {
+        let net_dir = PathBuf::from(format!("/sys/class/net/{dev}"));
+        if !net_dir.is_dir() {
+            continue;
+        }
+        if let Ok(qlen) = fs::read_to_string(net_dir.join("tx_queue_len"))
+            && qlen.trim().parse::<u64>().is_ok_and(|v| v > 512)
+        {
+            let _ = std::process::Command::new(ip)
+                .args(["link", "set", "dev", dev, "txqueuelen", "512"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        let already_tuned = std::process::Command::new(tc)
+            .args(["qdisc", "show", "dev", dev])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains("qdisc mq 1:") && s.contains("memory_limit 2Mb")
+            })
+            .unwrap_or(false);
+        if already_tuned {
+            continue;
+        }
+        let tx_queues = fs::read_dir(net_dir.join("queues"))
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("tx-")))
+                    .count()
+            })
+            .unwrap_or(0)
+            .clamp(1, 16);
+        let root_ok = std::process::Command::new(tc)
+            .args(["qdisc", "replace", "dev", dev, "root", "handle", "1:", "mq"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !root_ok {
+            continue;
+        }
+        for q in 1..=tx_queues {
+            let parent = format!("1:{q}");
+            let _ = std::process::Command::new(tc)
+                .args([
+                    "qdisc",
+                    "replace",
+                    "dev",
+                    dev,
+                    "parent",
+                    &parent,
+                    "fq_codel",
+                    "limit",
+                    "512",
+                    "flows",
+                    "1024",
+                    "quantum",
+                    "1514",
+                    "target",
+                    "5ms",
+                    "interval",
+                    "100ms",
+                    "memory_limit",
+                    "2Mb",
+                    "ecn",
+                    "drop_batch",
+                    "64",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 }
@@ -1462,6 +1637,8 @@ cac_time_left_seconds=N/A
         fs::write(dir.join("net/ipv4/tcp_mem"), "1048576\t1048576\t1048576\n").unwrap();
         fs::write(dir.join("net/core/rmem_default"), "1048576\n").unwrap();
         fs::write(dir.join("net/core/wmem_default"), "1048576\n").unwrap();
+        fs::write(dir.join("net/core/netdev_budget_usecs"), "20000\n").unwrap();
+        fs::write(dir.join("net/core/netdev_budget"), "300\n").unwrap();
 
         apply_u50_runtime_stability_guards_in(&dir);
 
@@ -1473,11 +1650,18 @@ cac_time_left_seconds=N/A
         );
         assert_eq!(fs::read_to_string(dir.join("net/core/rmem_default")).unwrap().trim(), "262144");
         assert_eq!(fs::read_to_string(dir.join("net/core/wmem_default")).unwrap().trim(), "262144");
+        assert_eq!(
+            fs::read_to_string(dir.join("net/core/netdev_budget_usecs")).unwrap().trim(),
+            "2000"
+        );
+        assert_eq!(fs::read_to_string(dir.join("net/core/netdev_budget")).unwrap().trim(), "128");
 
         // Already-sane custom values are left untouched
         fs::write(dir.join("vm/min_free_kbytes"), "16384\n").unwrap();
         fs::write(dir.join("net/ipv4/tcp_mem"), "12288 16384 24576\n").unwrap();
         fs::write(dir.join("net/core/rmem_default"), "131072\n").unwrap();
+        fs::write(dir.join("net/core/netdev_budget_usecs"), "1000\n").unwrap();
+        fs::write(dir.join("net/core/netdev_budget"), "64\n").unwrap();
         apply_u50_runtime_stability_guards_in(&dir);
         assert_eq!(fs::read_to_string(dir.join("vm/min_free_kbytes")).unwrap().trim(), "16384");
         assert_eq!(
@@ -1485,6 +1669,11 @@ cac_time_left_seconds=N/A
             "12288 16384 24576"
         );
         assert_eq!(fs::read_to_string(dir.join("net/core/rmem_default")).unwrap().trim(), "131072");
+        assert_eq!(
+            fs::read_to_string(dir.join("net/core/netdev_budget_usecs")).unwrap().trim(),
+            "1000"
+        );
+        assert_eq!(fs::read_to_string(dir.join("net/core/netdev_budget")).unwrap().trim(), "64");
 
         let _ = fs::remove_dir_all(&dir);
     }

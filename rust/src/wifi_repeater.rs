@@ -904,6 +904,7 @@ fn ensure_sta_iface() -> Result<(), String> {
     let _ = fs::write(format!("{base}/autoconf"), b"1\n");
     run_cmd(&ip, &["link", "set", STA_IFACE, "up"])?;
     disable_sta_power_save();
+    crate::u50_sys::apply_u50_wifi_qdisc_guards();
     Ok(())
 }
 

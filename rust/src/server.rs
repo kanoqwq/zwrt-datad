@@ -601,6 +601,12 @@ impl App {
             .start(app.inner.tx.subscribe(), app.clone());
         app.spawn_recovery();
         app.spawn_activity_flush();
+        // Re-apply once after late-starting boot services (`wlan0`, second `qrtr_rx`) are up.
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let _ = tokio::task::spawn_blocking(crate::u50_sys::apply_u50_runtime_stability_guards)
+                .await;
+        });
         {
             let lan_now = lan_view(&app).await;
             let subnet = crate::static_leases::LanSubnet::from_lan_view(&lan_now);

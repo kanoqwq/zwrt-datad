@@ -2339,16 +2339,23 @@ impl Store {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
+        // Set nice=+6 before exec so every Go runtime/worker thread inherits it from birth.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 6);
+                    Ok(())
+                });
+            }
+        }
 
         let mut child = cmd.spawn().map_err(|e| format!("启动养猫核心失败: {e}"))?;
         let pid = child.id();
-        // Gently deprioritize the proxy on single-core SoCs so Wi-Fi/softirq/system daemons
-        // never starve under load, and bias OOM score toward reclaiming only the proxy process.
+        // Bias OOM score toward reclaiming only the proxy process under extreme memory pressure.
         #[cfg(unix)]
         {
-            unsafe {
-                libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 6);
-            }
             let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), b"500\n");
         }
         let _ = atomic_write_file(Path::new(RUNTIME_PID), format!("{pid}\n").as_bytes(), 0o600);

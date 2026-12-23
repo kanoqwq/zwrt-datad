@@ -22,10 +22,13 @@ const MIN_SPEED_WINDOW_SECS: f64 = 0.25;
 const MAX_SPEED_WINDOW_SECS: f64 = 30.0;
 /// On QCA6490 (`wlan.ko`), each `NL80211_CMD_GET_STATION` triggered by
 /// `hostapd` `STA-FIRST`/`STA-NEXT` spins in kernel mode for ~90-120 ms per
-/// station at `nice -20`. Throttle live hostapd polls so background or
-/// back-to-back callers never saturate the single-core modem CPU.
-const WIFI_CACHE_TTL: Duration = Duration::from_millis(2500);
+/// station at `nice -20`. Under heavy Wi-Fi repeater throughput this stall
+/// triggers a `wlan0` TX backlog & softirq storm that can starve Modem IPC.
+/// Throttle live hostapd polls and skip them completely while `wlan0` is busy.
+const WIFI_CACHE_TTL: Duration = Duration::from_millis(5000);
 const BAND_CACHE_TTL: Duration = Duration::from_secs(60);
+const WLAN_BUSY_BYTES_PER_SEC: u64 = 4 * 1024 * 1024; // 4 MiB/s (~32 Mbps)
+const WLAN_RATE_MAX_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default)]
 pub struct StationSample {
@@ -146,6 +149,34 @@ struct WifiCache {
     stations: BTreeMap<String, StationSample>,
     stations_at: Option<Instant>,
     bands: BTreeMap<String, (String, Instant)>,
+    wlan_bytes_sample: Option<(u64, Instant)>,
+    wlan_bytes_per_sec: u64,
+    wlan_rate_at: Option<Instant>,
+}
+
+impl WifiCache {
+    fn observe_wlan_bytes(&mut self, total_bytes: u64, now: Instant) -> bool {
+        if let Some((prev_bytes, prev_at)) = self.wlan_bytes_sample {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt >= MIN_SPEED_WINDOW_SECS {
+                let delta = total_bytes.saturating_sub(prev_bytes);
+                self.wlan_bytes_per_sec = (delta as f64 / dt) as u64;
+                self.wlan_rate_at = Some(now);
+                self.wlan_bytes_sample = Some((total_bytes, now));
+            }
+        } else {
+            self.wlan_bytes_sample = Some((total_bytes, now));
+        }
+        self.wlan_rate_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= WLAN_RATE_MAX_AGE)
+            && self.wlan_bytes_per_sec >= WLAN_BUSY_BYTES_PER_SEC
+    }
+}
+
+fn read_wlan0_total_bytes() -> Option<u64> {
+    let rx = read_u64("/sys/class/net/wlan0/statistics/rx_bytes")?;
+    let tx = read_u64("/sys/class/net/wlan0/statistics/tx_bytes")?;
+    Some(rx.saturating_add(tx))
 }
 
 static TRACKER: OnceLock<Mutex<Tracker>> = OnceLock::new();
@@ -373,12 +404,19 @@ pub fn read_wifi_stations() -> BTreeMap<String, StationSample> {
 /// Read Wi-Fi station stats, returning `(stations, refreshed_now)`.
 /// When `allow_poll` is `false`, returns the cached map without touching any
 /// hostapd socket (0 ms). When `allow_poll` is `true`, polls `/var/run/hostapd/*`
-/// at most once per `WIFI_CACHE_TTL`.
+/// at most once per `WIFI_CACHE_TTL`, and skips polling completely while `wlan0`
+/// is carrying heavy throughput (`>= WLAN_BUSY_BYTES_PER_SEC`) so QCA `wlan.ko`
+/// never stalls the datapath at `nice -20`.
 fn read_wifi_stations_cached(allow_poll: bool) -> (BTreeMap<String, StationSample>, bool) {
     let now = Instant::now();
+    let wlan_bytes = read_wlan0_total_bytes();
     {
-        let guard = wifi_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = wifi_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let wlan_busy = wlan_bytes
+            .map(|total| guard.observe_wlan_bytes(total, now))
+            .unwrap_or(false);
         if !allow_poll
+            || wlan_busy
             || guard
                 .stations_at
                 .is_some_and(|at| now.saturating_duration_since(at) < WIFI_CACHE_TTL)
@@ -672,5 +710,25 @@ connected_time=34
         assert!(cold[0].get("stats_available").is_none());
         assert_eq!(cold[1]["conn"], "usb");
         assert_eq!(cold[1]["stats_available"], true);
+    }
+
+    #[test]
+    fn wifi_cache_detects_heavy_wlan_throughput_and_recovers_when_idle() {
+        let mut cache = WifiCache::default();
+        let t0 = Instant::now();
+        // First sample seeds baseline without reporting busy.
+        assert!(!cache.observe_wlan_bytes(1_000_000, t0));
+        // 1s later: +2 MiB/s -> below 4 MiB/s threshold.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!cache.observe_wlan_bytes(3_000_000, t1));
+        // 1s later: +20 MiB/s -> busy, must suppress blocking hostapd STA-FIRST.
+        let t2 = t1 + Duration::from_secs(1);
+        assert!(cache.observe_wlan_bytes(23_000_000, t2));
+        // 100ms later (within MIN_SPEED_WINDOW_SECS): stays busy from fresh rate.
+        let t2b = t2 + Duration::from_millis(100);
+        assert!(cache.observe_wlan_bytes(25_000_000, t2b));
+        // 1s later: +500 KiB/s -> idle again, polling resumes.
+        let t3 = t2 + Duration::from_secs(1);
+        assert!(!cache.observe_wlan_bytes(23_500_000, t3));
     }
 }
