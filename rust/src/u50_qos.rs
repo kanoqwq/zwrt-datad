@@ -1,6 +1,278 @@
 //! Publish one coherent, identified data session. Never combine an IMS QCI or
 //! an old log's AMBR with a different DIAG session.
+//!
+//! Because 5GS/EPS NAS only transmits `PDU Session Establishment Accept` (which
+//! carries 5QI/QCI and Session-AMBR) when a session is established or modified,
+//! a datad/diag-worker restart or reboot after modem attach leaves live
+//! `qos_sessions` empty until the next reconnect. We therefore persist the last
+//! valid session QoS per `(iccid, mcc, mnc, domain)` in `qos-cache.json` (only
+//! written when values change) and serve it exclusively while cellular WAN is
+//! connected on the same SIM, PLMN, NAS domain, and APN.
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const CACHE_FILE: &str = "qos-cache.json";
+const MAX_CACHE_ENTRIES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedQos {
+    iccid: String,
+    mcc: i64,
+    mnc: i64,
+    domain: String,
+    #[serde(default)]
+    apn: String,
+    #[serde(default)]
+    wan_apn: String,
+    qci: u64,
+    #[serde(default)]
+    ambr_dl: String,
+    #[serde(default)]
+    ambr_ul: String,
+    #[serde(default)]
+    session_id: u64,
+    #[serde(default)]
+    sampled_at: u64,
+    #[serde(default)]
+    updated_at: u64,
+}
+
+#[derive(Default)]
+struct QosCacheStore {
+    path: Option<PathBuf>,
+    loaded: bool,
+    entries: Vec<CachedQos>,
+}
+
+static QOS_CACHE: OnceLock<Mutex<QosCacheStore>> = OnceLock::new();
+
+fn cache_store() -> &'static Mutex<QosCacheStore> {
+    QOS_CACHE.get_or_init(|| Mutex::new(QosCacheStore::default()))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn init_cache_dir(data_dir: &Path) {
+    let path = data_dir.join(CACHE_FILE);
+    let mut store = cache_store().lock().unwrap_or_else(|e| e.into_inner());
+    if store.path.as_ref() == Some(&path) && store.loaded {
+        return;
+    }
+    store.entries = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<CachedQos>>(&raw).ok())
+        .unwrap_or_default();
+    if store.entries.len() > MAX_CACHE_ENTRIES {
+        store.entries.truncate(MAX_CACHE_ENTRIES);
+    }
+    store.path = Some(path);
+    store.loaded = true;
+}
+
+fn persist_entries(path: &Path, entries: &[CachedQos]) {
+    let Ok(bytes) = serde_json::to_vec(entries) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let tmp = parent.join(format!(".{CACHE_FILE}.tmp.{}", std::process::id()));
+    if let Ok(mut file) = fs::File::create(&tmp) {
+        if file.write_all(&bytes).is_ok() {
+            let _ = file.sync_all();
+            drop(file);
+            if fs::rename(&tmp, path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            return;
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+}
+
+fn domain_for_rat(rat: &str, hint: Option<&str>) -> &'static str {
+    match rat.to_ascii_uppercase().as_str() {
+        "SA" | "NR" | "NR5G" | "5G" => "5gs",
+        "LTE" | "LTE_CA" | "LTE_A" => "eps",
+        "NSA" | "ENDC" | "LTE-NSA" => match hint {
+            Some("5gs") => "5gs",
+            _ => "eps",
+        },
+        _ => "",
+    }
+}
+
+pub fn wan_status_connected(wan_status: &str) -> bool {
+    let lower = wan_status.trim().to_ascii_lowercase();
+    !lower.is_empty() && lower.contains("connected") && !lower.contains("disconnect")
+}
+
+fn apn_compatible(active_apn: &str, cached_apn: &str) -> bool {
+    let a = active_apn.trim();
+    let c = cached_apn.trim();
+    if a.is_empty() || c.is_empty() {
+        return true;
+    }
+    let a_head = a.split('.').next().unwrap_or(a);
+    let c_head = c.split('.').next().unwrap_or(c);
+    a.eq_ignore_ascii_case(c) || a_head.eq_ignore_ascii_case(c_head)
+}
+
+pub fn state_with_cache(
+    signaling: &Value,
+    rat: &str,
+    wan_connected: bool,
+    iccid: &str,
+    mcc: i64,
+    mnc: i64,
+    active_apn: &str,
+    fallback: impl FnOnce() -> crate::qos::Values,
+) -> Value {
+    let live = state(signaling, rat, fallback);
+    let hint_domain = live
+        .get("domain")
+        .and_then(Value::as_str)
+        .or_else(|| signaling.get("qos_domain").and_then(Value::as_str));
+    let domain = domain_for_rat(rat, hint_domain);
+    let norm_iccid = iccid.trim();
+
+    if live.get("available").and_then(Value::as_bool) == Some(true) {
+        let mut live = live;
+        let qci = live.get("qci").and_then(Value::as_u64).unwrap_or(0);
+        let mut ambr_dl = live
+            .get("ambr_dl")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut ambr_ul = live
+            .get("ambr_ul")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if wan_connected
+            && !domain.is_empty()
+            && (qci > 0 || !ambr_dl.is_empty() || !ambr_ul.is_empty())
+        {
+            let apn = live
+                .get("apn")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(active_apn)
+                .trim()
+                .to_owned();
+            let norm_wan_apn = active_apn.trim().to_owned();
+            let session_id = live.get("session_id").and_then(Value::as_u64).unwrap_or(0);
+            let sampled_at = live
+                .get("sampled_at")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(now_unix);
+            let mut store = cache_store().lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = true;
+            if let Some(pos) = store.entries.iter().position(|e| {
+                e.iccid == norm_iccid && e.mcc == mcc && e.mnc == mnc && e.domain == domain
+            }) {
+                let prev = &store.entries[pos];
+                let same_apn = apn_compatible(&apn, &prev.apn)
+                    || (!norm_wan_apn.is_empty()
+                        && !prev.wan_apn.is_empty()
+                        && apn_compatible(&norm_wan_apn, &prev.wan_apn));
+                // Preserve cached AMBR if a partial live NAS message (e.g. N26 TAU mapped EPS
+                // or Modify Bearer QCI-only update) omitted AMBR on the same SIM/PLMN/domain/APN.
+                if ambr_dl.is_empty()
+                    && ambr_ul.is_empty()
+                    && !prev.ambr_dl.is_empty()
+                    && same_apn
+                {
+                    ambr_dl = prev.ambr_dl.clone();
+                    ambr_ul = prev.ambr_ul.clone();
+                    if let Some(obj) = live.as_object_mut() {
+                        obj.insert("ambr_dl".into(), json!(ambr_dl));
+                        obj.insert("ambr_ul".into(), json!(ambr_ul));
+                    }
+                }
+                if prev.qci == qci
+                    && prev.ambr_dl == ambr_dl
+                    && prev.ambr_ul == ambr_ul
+                    && prev.apn.eq_ignore_ascii_case(&apn)
+                    && prev.wan_apn.eq_ignore_ascii_case(&norm_wan_apn)
+                {
+                    changed = false;
+                } else {
+                    store.entries.remove(pos);
+                }
+            }
+            if changed {
+                store.entries.insert(
+                    0,
+                    CachedQos {
+                        iccid: norm_iccid.to_owned(),
+                        mcc,
+                        mnc,
+                        domain: domain.to_owned(),
+                        apn,
+                        wan_apn: norm_wan_apn,
+                        qci,
+                        ambr_dl,
+                        ambr_ul,
+                        session_id,
+                        sampled_at,
+                        updated_at: now_unix(),
+                    },
+                );
+                if store.entries.len() > MAX_CACHE_ENTRIES {
+                    store.entries.truncate(MAX_CACHE_ENTRIES);
+                }
+                if let Some(path) = store.path.clone() {
+                    persist_entries(&path, &store.entries);
+                }
+            }
+        }
+        return live;
+    }
+
+    let reason = live.get("reason").and_then(Value::as_str).unwrap_or_default();
+    if !wan_connected || domain.is_empty() || reason == "multiple_data_sessions" {
+        return live;
+    }
+
+    let store = cache_store().lock().unwrap_or_else(|e| e.into_inner());
+    let matched = store.entries.iter().find(|e| {
+        e.iccid == norm_iccid
+            && e.mcc == mcc
+            && e.mnc == mnc
+            && e.domain == domain
+            && (apn_compatible(active_apn, &e.apn)
+                || (!e.wan_apn.is_empty() && apn_compatible(active_apn, &e.wan_apn)))
+    });
+    if let Some(c) = matched {
+        return json!({
+            "qci": c.qci,
+            "ambr_dl": c.ambr_dl,
+            "ambr_ul": c.ambr_ul,
+            "available": true,
+            "cached": true,
+            "source": "diag_nas_cache",
+            "reason": "",
+            "apn": c.apn,
+            "session_id": c.session_id,
+            "domain": c.domain,
+            "sampled_at": c.sampled_at
+        });
+    }
+    live
+}
 
 fn data_apn(apn: &str) -> bool {
     if apn.is_empty()
@@ -168,5 +440,76 @@ mod tests {
         assert_eq!(value["ambr_dl"], "1000.000");
         assert_eq!(value["domain"], "eps");
         assert!(!data_apn("IMS.mnc001.mcc460.gprs"));
+    }
+
+    #[test]
+    fn persistent_qos_cache_survives_restart_and_isolates_sim_domain_and_wan() {
+        let dir = std::env::temp_dir().join(format!("u50-qos-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let mut store = cache_store().lock().unwrap_or_else(|e| e.into_inner());
+            *store = QosCacheStore::default();
+        }
+        init_cache_dir(&dir);
+
+        // Live capture populates persistent disk cache.
+        let live = state_with_cache(
+            &diag(json!([data()])),
+            "SA",
+            true,
+            "898601234567890",
+            460,
+            1,
+            "internet",
+            crate::qos::Values::default,
+        );
+        assert_eq!(live["available"], true);
+        assert_eq!(live["source"], "diag_nas");
+        assert!(dir.join(CACHE_FILE).is_file());
+
+        // Simulate process restart by clearing in-memory store and re-initializing from disk.
+        {
+            let mut store = cache_store().lock().unwrap_or_else(|e| e.into_inner());
+            *store = QosCacheStore::default();
+        }
+        init_cache_dir(&dir);
+
+        // Empty live diag_nas while connected on same SIM/PLMN/5GS serves cached QoS.
+        let restored = state_with_cache(
+            &diag(json!([])),
+            "SA",
+            true,
+            "898601234567890",
+            460,
+            1,
+            "internet",
+            crate::qos::Values::default,
+        );
+        assert_eq!(restored["available"], true);
+        assert_eq!(restored["cached"], true);
+        assert_eq!(restored["source"], "diag_nas_cache");
+        assert_eq!(restored["qci"], 9);
+        assert_eq!(restored["ambr_dl"], "1000.000");
+
+        // Disconnected WAN, different SIM, different RAT domain, or different APN must NOT reuse cache.
+        assert_eq!(
+            state_with_cache(&diag(json!([])), "SA", false, "898601234567890", 460, 1, "internet", crate::qos::Values::default)["available"],
+            false
+        );
+        assert_eq!(
+            state_with_cache(&diag(json!([])), "SA", true, "898699999999999", 460, 1, "internet", crate::qos::Values::default)["available"],
+            false
+        );
+        assert_eq!(
+            state_with_cache(&diag(json!([])), "LTE", true, "898601234567890", 460, 1, "internet", crate::qos::Values::default)["available"],
+            false
+        );
+        assert_eq!(
+            state_with_cache(&diag(json!([])), "SA", true, "898601234567890", 460, 1, "privateapn", crate::qos::Values::default)["available"],
+            false
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

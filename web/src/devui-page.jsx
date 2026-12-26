@@ -6,8 +6,10 @@ import {
   Box,
   Button,
   ColorInput,
+  Divider,
   Group,
   Loader,
+  Select,
   Slider,
   Stack,
   Switch,
@@ -17,9 +19,12 @@ import {
   Tooltip,
 } from "@mantine/core";
 import {
+  ArrowLeft,
+  ArrowRight,
   Check,
   Gamepad2,
   Image as ImageIcon,
+  LayoutGrid,
   Monitor,
   Pencil,
   Play,
@@ -36,6 +41,282 @@ import { InfoGrid, Panel, notify, useServices } from "./ui.jsx";
 
 const SCREEN_W = 240;
 const SCREEN_H = 320;
+
+const HOME_TILE_OPTIONS = [
+  { value: "month_data", label: "本月用量（点击进流量）" },
+  { value: "day_data", label: "日用量（点击进流量）" },
+  { value: "memory", label: "内存占用（点击进系统）" },
+  { value: "temps", label: "温度 · 主 CPU 副电池（点击进系统）" },
+  { value: "cpu", label: "CPU 占用率与温度（点击进系统）" },
+  { value: "qci_ambr", label: "QCI 与 AMBR 速率（点击进信号）" },
+  { value: "signal", label: "信号强度与频段（点击进信号）" },
+  { value: "clients", label: "Wi-Fi 连接数量（点击进设备）" },
+  { value: "battery", label: "电池信息 · 功率/电压/电流（点击进电池）" },
+  { value: "uptime", label: "运行时长（点击进系统）" },
+  { value: "cat", label: "养猫状态 · 节点/设备/开关（点击进养猫）" },
+  { value: "sms", label: "短信状态 · 未读数（点击进短信）" },
+];
+
+const LAYOUT_DEFAULT_TILES = {
+  amoled: ["signal", "clients", "cpu", "month_data"],
+  aurora: ["cpu", "clients", "month_data", "signal"],
+  nord: ["memory", "signal", "cpu", "month_data"],
+  zen: ["clients", "month_data", "cpu", "uptime"],
+  catppuccin: ["month_data", "signal", "memory", "clients"],
+};
+
+const SLOT_POSITIONS = ["左上 · #1", "右上 · #2", "左下 · #3", "右下 · #4"];
+
+const HOME_LAYOUT_PRESETS = [
+  {
+    id: "classic",
+    name: "经典表盘",
+    desc: "圆形电量时钟环 · 今日/本月双卡",
+    bg: "radial-gradient(circle at 50% 38%, #19344c 0%, #0c1626 55%, #070c15 88%)",
+    cardBg: "rgba(22,30,44,0.72)",
+    cardBorder: "rgba(56,208,255,0.28)",
+    accent: "#38d0ff",
+    accent2: "#ff7ac8",
+    surface: "#161e2c",
+    hero: "classic",
+    tiles: ["#38d0ff", "#ff7ac8"],
+  },
+  {
+    id: "amoled",
+    name: "AMOLED",
+    desc: "纯黑居中时钟 · 波形 · 信号/连接/处理器/用量",
+    bg: "#000000",
+    cardBg: "#0b0e12",
+    cardBorder: "rgba(255,255,255,0.14)",
+    accent: "#34d399",
+    accent2: "#f59e0b",
+    surface: "#0d1117",
+    hero: "center",
+    tiles: ["#f59e0b", "#fbbf24", "#34d399", "#2dd4bf"],
+  },
+  {
+    id: "aurora",
+    name: "Aurora",
+    desc: "深青极光 · 右刻度电量环 · 波形 · 2×2 指标",
+    bg: "radial-gradient(circle at 75% 18%, #0f4348 0%, #072126 55%, #041216 92%)",
+    cardBg: "rgba(11,36,41,0.82)",
+    cardBorder: "rgba(45,212,191,0.28)",
+    accent: "#2dd4bf",
+    accent2: "#a78bfa",
+    surface: "#0b2429",
+    hero: "right-ring",
+    tiles: ["#2dd4bf", "#a78bfa", "#34d399", "#a78bfa"],
+  },
+  {
+    id: "nord",
+    name: "Nord",
+    desc: "北欧灰蓝 · 右电量环竖分割 · 内存/信号/CPU/用量",
+    bg: "#242a35",
+    cardBg: "#2e3440",
+    cardBorder: "rgba(136,192,208,0.26)",
+    accent: "#88c0d0",
+    accent2: "#ebcb8b",
+    surface: "#2e3440",
+    hero: "right-ring-div",
+    tiles: ["#d08770", "#ebcb8b", "#88c0d0", "#a3be8c"],
+  },
+  {
+    id: "zen",
+    name: "Zen",
+    desc: "森林暗绿 · 居中时钟 · 连接/用量/处理器/已运行",
+    bg: "radial-gradient(circle at 60% 24%, #233122 0%, #141c14 55%, #0d120d 92%)",
+    cardBg: "rgba(25,34,25,0.84)",
+    cardBorder: "rgba(163,190,140,0.25)",
+    accent: "#a3be8c",
+    accent2: "#d8b980",
+    surface: "#192219",
+    hero: "center",
+    tiles: ["#d8b980", "#a3be8c", "#a3be8c", "#c8d6a0"],
+  },
+  {
+    id: "catppuccin",
+    name: "Catppuccin",
+    desc: "莫兰迪紫 · 粗弧电量环竖分割 · 用量/信号/内存/连接",
+    bg: "radial-gradient(circle at 30% 18%, #2b2042 0%, #1c172b 55%, #141120 92%)",
+    cardBg: "rgba(38,31,56,0.86)",
+    cardBorder: "rgba(203,166,247,0.28)",
+    accent: "#cba6f7",
+    accent2: "#f5c2e7",
+    surface: "#261f38",
+    hero: "left-ring-thick",
+    tiles: ["#cba6f7", "#f5c2e7", "#f38ba8", "#94e2d5"],
+  },
+];
+
+function HomeLayoutMockup({ preset }) {
+  return (
+    <Box
+      style={{
+        width: "100%",
+        aspectRatio: "3 / 4",
+        borderRadius: 10,
+        background: preset.bg,
+        padding: 7,
+        display: "flex",
+        flexDirection: "column",
+        gap: 5,
+        position: "relative",
+        overflow: "hidden",
+        color: "#f2f6fa",
+        userSelect: "none",
+      }}
+    >
+      {/* Mini status bar */}
+      <Box style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 7, opacity: 0.72, lineHeight: 1 }}>
+        <span>07:35</span>
+        <span>5G · 62%</span>
+      </Box>
+
+      {preset.hero === "classic" ? (
+        <>
+          <Box style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <Box
+              style={{
+                width: "74%",
+                aspectRatio: "1 / 1",
+                borderRadius: "50%",
+                border: `2px solid ${preset.accent}`,
+                background: preset.cardBg,
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 2,
+              }}
+            >
+              <span style={{ fontSize: 15, fontWeight: 700, lineHeight: 1 }}>07:35</span>
+              <span style={{ fontSize: 6.5, opacity: 0.72 }}>5G 中国移动</span>
+              <span style={{ fontSize: 6, color: preset.accent }}>↓23M ↑3.1M</span>
+            </Box>
+          </Box>
+          <Box style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+            {["今日", "本月"].map((lbl, idx) => (
+              <Box key={lbl} style={{ borderRadius: 6, padding: "4px 5px", background: preset.cardBg, border: `1px solid ${preset.cardBorder}` }}>
+                <div style={{ fontSize: 6, opacity: 0.65 }}>{lbl}</div>
+                <div style={{ fontSize: 7.5, fontWeight: 700, color: idx === 0 ? "#f2f6fa" : preset.accent }}>{idx === 0 ? "1.2G" : "17.4G"}</div>
+              </Box>
+            ))}
+          </Box>
+        </>
+      ) : (
+        <>
+          {/* Hero block */}
+          {preset.hero === "center" ? (
+            <Box style={{ textAlign: "center", padding: "3px 0 2px" }}>
+              <div style={{ fontSize: 16, fontWeight: 700, lineHeight: 1.05, letterSpacing: 0.5 }}>07:35</div>
+              <div style={{ fontSize: 6.5, opacity: 0.65, marginTop: 1 }}>12月25日 周五</div>
+              <div style={{ fontSize: 6.5, fontWeight: 700, color: preset.accent, marginTop: 1 }}>5G 中国移动</div>
+            </Box>
+          ) : (
+            <Box
+              style={{
+                borderRadius: 7,
+                padding: "5px 6px",
+                background: preset.cardBg,
+                border: `1px solid ${preset.cardBorder}`,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: preset.hero === "right-ring" ? "space-between" : "center",
+                gap: 5,
+                flexDirection: preset.hero === "right-ring" || preset.hero === "right-ring-div" ? "row" : "row-reverse",
+              }}
+            >
+              <Box style={{ flex: 1, minWidth: 0, textAlign: preset.hero === "right-ring" ? "left" : "center" }}>
+                <div style={{ fontSize: 6, color: preset.hero === "right-ring" ? preset.accent : "rgba(255,255,255,0.65)" }}>
+                  {preset.hero === "right-ring" ? "5G 中国移动" : "12月25日"}
+                </div>
+                <div style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.1 }}>07:35</div>
+                <div style={{ fontSize: 6, color: preset.hero === "right-ring" ? "rgba(255,255,255,0.65)" : preset.accent }}>
+                  {preset.hero === "right-ring" ? "12月25日" : "5G 中国移动"}
+                </div>
+              </Box>
+              {(preset.hero === "right-ring-div" || preset.hero === "left-ring-thick") && (
+                <Box style={{ width: 1, height: 24, background: "rgba(255,255,255,0.20)", flexShrink: 0 }} />
+              )}
+              <Box style={{ width: preset.hero === "right-ring" ? "auto" : "38%", display: "flex", justifyContent: "center", flexShrink: 0 }}>
+                <svg width="28" height="28" viewBox="0 0 32 32" style={{ flexShrink: 0 }}>
+                  {preset.hero === "right-ring" && (
+                    <circle cx="16" cy="16" r="14.5" fill="none" stroke={preset.accent} strokeOpacity="0.45" strokeWidth="1" strokeDasharray="1.3 2.5" />
+                  )}
+                  <circle cx="16" cy="16" r="11" fill="none" stroke="rgba(255,255,255,0.14)" strokeWidth={preset.hero === "left-ring-thick" ? "3.4" : "2.2"} />
+                  <circle
+                    cx="16"
+                    cy="16"
+                    r="11"
+                    fill="none"
+                    stroke={preset.accent}
+                    strokeWidth={preset.hero === "left-ring-thick" ? "3.4" : "2.2"}
+                    strokeDasharray="44 69"
+                    strokeLinecap="round"
+                    transform="rotate(-90 16 16)"
+                  />
+                  <text x="16" y="18.2" textAnchor="middle" fill="#f2f6fa" fontSize="7" fontWeight="700">62%</text>
+                </svg>
+              </Box>
+            </Box>
+          )}
+
+          {/* Sparkline speed card */}
+          <Box
+            style={{
+              borderRadius: 7,
+              padding: "4px 6px 3px",
+              background: preset.cardBg,
+              border: `1px solid ${preset.cardBorder}`,
+            }}
+          >
+            <Box style={{ display: "flex", justifyContent: "space-between", fontSize: 6.5, fontWeight: 700 }}>
+              <span style={{ color: preset.accent }}>↓ 23M</span>
+              <span style={{ color: preset.accent2 }}>↑ 3.1M</span>
+            </Box>
+            <svg width="100%" height="16" viewBox="0 0 100 18" preserveAspectRatio="none" style={{ display: "block", marginTop: 2 }}>
+              <path d="M0,15 L14,12 L28,13 L42,6 L58,10 L74,7 L88,11 L100,4 L100,18 L0,18 Z" fill={preset.accent} fillOpacity="0.18" />
+              <polyline points="0,16 16,15 34,13 52,14 70,12 86,14 100,11" fill="none" stroke={preset.accent2} strokeWidth="1.2" />
+              <polyline points="0,15 14,12 28,13 42,6 58,10 74,7 88,11 100,4" fill="none" stroke={preset.accent} strokeWidth="1.6" />
+            </svg>
+          </Box>
+
+          {/* 2x2 metric tiles */}
+          <Box style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4, flex: 1 }}>
+            {preset.tiles.map((tc, idx) => (
+              <Box
+                key={idx}
+                style={{
+                  borderRadius: 6,
+                  padding: "4px 5px",
+                  background: preset.cardBg,
+                  border: `1px solid ${preset.cardBorder}`,
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                }}
+              >
+                <Box style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <Box style={{ width: 16, height: 3, borderRadius: 2, background: "rgba(255,255,255,0.28)" }} />
+                  <Box style={{ width: 4, height: 4, borderRadius: "50%", background: tc }} />
+                </Box>
+                <Box style={{ width: "68%", height: 5, borderRadius: 2, background: "rgba(255,255,255,0.82)" }} />
+                <Box style={{ width: "45%", height: 2.5, borderRadius: 2, background: tc, opacity: 0.8 }} />
+              </Box>
+            ))}
+          </Box>
+        </>
+      )}
+
+      {/* Mini page dots */}
+      <Box style={{ display: "flex", justifyContent: "center", gap: 3, paddingTop: 1 }}>
+        <Box style={{ width: 10, height: 2.5, borderRadius: 2, background: preset.accent }} />
+        <Box style={{ width: 2.5, height: 2.5, borderRadius: "50%", background: "rgba(255,255,255,0.28)" }} />
+        <Box style={{ width: 2.5, height: 2.5, borderRadius: "50%", background: "rgba(255,255,255,0.28)" }} />
+      </Box>
+    </Box>
+  );
+}
 
 function renderCoverToDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -410,6 +691,9 @@ export function DevuiPage() {
   const [liquidGlass, setLiquidGlass] = useState(true);
   const [themeColor, setThemeColor] = useState("#38d0ff");
   const [surfaceColor, setSurfaceColor] = useState("#161e2c");
+  const [homeLayout, setHomeLayout] = useState("classic");
+  const [homeTiles, setHomeTiles] = useState([]);
+  const [syncPaletteOnLayout, setSyncPaletteOnLayout] = useState(true);
   const [touchedStyle, setTouchedStyle] = useState(false);
 
   const st = resource.data;
@@ -418,6 +702,12 @@ export function DevuiPage() {
   const wp = st?.wallpaper ?? {};
   const themeSupported = typeof wp.liquid_glass === "boolean" && typeof wp.theme_color === "string";
   const surfaceSupported = typeof wp.surface_color === "string";
+  const layoutSupported = typeof wp.home_layout === "string";
+  const tilesSupported = Array.isArray(wp.home_tiles);
+  const effectiveTiles =
+    homeTiles.length === 4
+      ? homeTiles
+      : (LAYOUT_DEFAULT_TILES[homeLayout] ?? LAYOUT_DEFAULT_TILES.amoled);
   const validSurfaceColor = /^#[0-9a-f]{6}$/i.test(surfaceColor);
   const validThemeColor = /^#[0-9a-f]{6}$/i.test(themeColor);
   const canReadWallpaper = (connection?.capabilities?.controls ?? []).includes("devui.wallpaper.get");
@@ -455,7 +745,9 @@ export function DevuiPage() {
     if (typeof wp.liquid_glass === "boolean") setLiquidGlass(wp.liquid_glass);
     if (typeof wp.theme_color === "string") setThemeColor(wp.theme_color);
     if (typeof wp.surface_color === "string") setSurfaceColor(wp.surface_color);
-  }, [st, touchedStyle, wp.dim, wp.blur, wp.liquid_glass, wp.theme_color, wp.surface_color]);
+    if (typeof wp.home_layout === "string") setHomeLayout(wp.home_layout);
+    if (Array.isArray(wp.home_tiles)) setHomeTiles(wp.home_tiles);
+  }, [st, touchedStyle, wp.dim, wp.blur, wp.liquid_glass, wp.theme_color, wp.surface_color, wp.home_layout, wp.home_tiles]);
 
   if (!hasDevui) {
     return (
@@ -506,6 +798,9 @@ export function DevuiPage() {
       if (!validSurfaceColor) return;
       payload.surface_color = surfaceColor.toLowerCase();
     }
+    if (layoutSupported) {
+      payload.home_layout = homeLayout;
+    }
     if (previewUrl) payload.image_base64 = previewUrl;
     const result = await runAction(
       "devui.wallpaper.set",
@@ -516,6 +811,49 @@ export function DevuiPage() {
     if (previewUrl) setPreviewRevision(v => v + 1);
     setPreviewUrl("");
     setTouchedStyle(false);
+  }
+
+  async function selectHomeLayout(preset) {
+    if (!installed || op.busy || !layoutSupported) return;
+    setHomeLayout(preset.id);
+    const payload = { home_layout: preset.id };
+    if (syncPaletteOnLayout) {
+      if (themeSupported) {
+        payload.theme_color = preset.accent.toLowerCase();
+        setThemeColor(preset.accent.toLowerCase());
+      }
+      if (surfaceSupported) {
+        payload.surface_color = preset.surface.toLowerCase();
+        setSurfaceColor(preset.surface.toLowerCase());
+      }
+    }
+    const result = await runAction(
+      "devui.wallpaper.set",
+      payload,
+      `主页布局已切换为「${preset.name}」并热加载到屏幕`,
+    );
+    if (result) setTouchedStyle(false);
+  }
+
+  async function saveHomeTiles(nextTiles, message) {
+    if (!installed || op.busy || !tilesSupported) return;
+    setHomeTiles(nextTiles);
+    await runAction("devui.wallpaper.set", { home_tiles: nextTiles }, message);
+  }
+
+  function onTileChange(slotIdx, nextId) {
+    if (!nextId) return;
+    const next = [...effectiveTiles];
+    next[slotIdx] = nextId;
+    saveHomeTiles(next, "主页 2×2 指标卡片已更新并热加载到屏幕");
+  }
+
+  function onTileSwap(slotIdx, delta) {
+    const target = slotIdx + delta;
+    if (target < 0 || target > 3) return;
+    const next = [...effectiveTiles];
+    [next[slotIdx], next[target]] = [next[target], next[slotIdx]];
+    saveHomeTiles(next, "主页 2×2 卡片顺序已调整");
   }
 
   async function clearWallpaper() {
@@ -614,6 +952,175 @@ export function DevuiPage() {
                 )
               }
             />
+          </Stack>
+        </Panel>
+
+        <Panel
+          title="主页主题布局"
+          icon={LayoutGrid}
+          right={
+            <Badge variant="light" color="cyan">
+              当前：{HOME_LAYOUT_PRESETS.find((p) => p.id === homeLayout)?.name || "经典表盘"}
+            </Badge>
+          }
+        >
+          <Stack gap="sm">
+            <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+              <Text size="sm" c="dimmed">
+                点击任意主题卡片即可实时热切换到设备主页（含实时网速波形、2×2 指标卡与电量环，且与自定义壁纸完全兼容）。
+              </Text>
+              <Switch
+                size="xs"
+                label="切换时同步全局配色"
+                checked={syncPaletteOnLayout}
+                disabled={!installed || op.busy || !layoutSupported}
+                onChange={(e) => setSyncPaletteOnLayout(e.currentTarget.checked)}
+              />
+            </Group>
+            {installed && !layoutSupported && (
+              <Text size="xs" c="dimmed">更新 datad 后可切换屏幕主页主题布局</Text>
+            )}
+            <Box
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(128px, 1fr))",
+                gap: 10,
+              }}
+            >
+              {HOME_LAYOUT_PRESETS.map((preset) => {
+                const active = homeLayout === preset.id;
+                return (
+                  <Box
+                    key={preset.id}
+                    component="button"
+                    type="button"
+                    disabled={!installed || op.busy || !layoutSupported}
+                    onClick={() => selectHomeLayout(preset)}
+                    style={{
+                      appearance: "none",
+                      background: "var(--control-bg)",
+                      border: active
+                        ? `2px solid ${preset.accent}`
+                        : "1px solid var(--mantine-color-default-border)",
+                      borderRadius: 12,
+                      padding: 8,
+                      textAlign: "left",
+                      cursor: !installed || op.busy || !layoutSupported ? "not-allowed" : "pointer",
+                      opacity: !installed || !layoutSupported ? 0.55 : 1,
+                      boxShadow: active ? `0 0 0 2px ${preset.accent}33` : "none",
+                      transition: "border-color 140ms ease, transform 120ms ease",
+                    }}
+                  >
+                    <HomeLayoutMockup preset={preset} />
+                    <Group justify="space-between" align="center" mt={6} gap={4} wrap="nowrap">
+                      <Text size="xs" fw={700} truncate>
+                        {preset.name}
+                      </Text>
+                      {active && (
+                        <Badge size="xs" variant="filled" color="teal" px={5} leftSection={<Check size={10} />}>
+                          使用中
+                        </Badge>
+                      )}
+                    </Group>
+                    <Text size="10px" c="dimmed" mt={2} lineClamp={2} style={{ lineHeight: 1.35 }}>
+                      {preset.desc}
+                    </Text>
+                  </Box>
+                );
+              })}
+            </Box>
+
+            {homeLayout !== "classic" && (
+              <>
+                <Divider my={4} />
+                <Stack gap="xs">
+                  <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+                    <Box>
+                      <Group gap="xs" align="center">
+                        <Text size="sm" fw={700}>
+                          底部 2×2 指标卡片自定义
+                        </Text>
+                        <Badge size="xs" variant="light" color={homeTiles.length === 4 ? "cyan" : "gray"}>
+                          {homeTiles.length === 4 ? "自定义" : "主题默认"}
+                        </Badge>
+                      </Group>
+                      <Text size="xs" c="dimmed">
+                        自由选择 4 个卡片的显示内容与顺序，屏幕端全部支持点击跳转到对应页面。
+                      </Text>
+                    </Box>
+                    <Button
+                      size="compact-xs"
+                      variant="light"
+                      leftSection={<RotateCcw size={12} />}
+                      disabled={!installed || op.busy || !tilesSupported || homeTiles.length === 0}
+                      onClick={() => saveHomeTiles([], "已恢复当前主题默认卡片配置")}
+                    >
+                      恢复主题默认
+                    </Button>
+                  </Group>
+                  {installed && !tilesSupported && (
+                    <Text size="xs" c="dimmed">更新 datad 后可自定义底部 2×2 指标卡片</Text>
+                  )}
+                  <Box
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                      gap: 10,
+                    }}
+                  >
+                    {[0, 1, 2, 3].map((slotIdx) => (
+                      <Box
+                        key={slotIdx}
+                        style={{
+                          borderRadius: 10,
+                          padding: "8px 10px",
+                          background: "var(--control-bg)",
+                          border: "1px solid var(--mantine-color-default-border)",
+                        }}
+                      >
+                        <Group justify="space-between" align="center" mb={6} gap={4}>
+                          <Text size="xs" fw={700} c="dimmed">
+                            {SLOT_POSITIONS[slotIdx]}
+                          </Text>
+                          <Group gap={4}>
+                            <Tooltip label="前移一位">
+                              <ActionIcon
+                                size="xs"
+                                variant="subtle"
+                                disabled={!installed || op.busy || !tilesSupported || slotIdx === 0}
+                                onClick={() => onTileSwap(slotIdx, -1)}
+                                aria-label={`前移 ${SLOT_POSITIONS[slotIdx]}`}
+                              >
+                                <ArrowLeft size={13} />
+                              </ActionIcon>
+                            </Tooltip>
+                            <Tooltip label="后移一位">
+                              <ActionIcon
+                                size="xs"
+                                variant="subtle"
+                                disabled={!installed || op.busy || !tilesSupported || slotIdx === 3}
+                                onClick={() => onTileSwap(slotIdx, 1)}
+                                aria-label={`后移 ${SLOT_POSITIONS[slotIdx]}`}
+                              >
+                                <ArrowRight size={13} />
+                              </ActionIcon>
+                            </Tooltip>
+                          </Group>
+                        </Group>
+                        <Select
+                          size="xs"
+                          allowDeselect={false}
+                          data={HOME_TILE_OPTIONS}
+                          value={effectiveTiles[slotIdx]}
+                          disabled={!installed || op.busy || !tilesSupported}
+                          onChange={(val) => onTileChange(slotIdx, val)}
+                        />
+                      </Box>
+                    ))}
+                  </Box>
+                </Stack>
+              </>
+            )}
           </Stack>
         </Panel>
 

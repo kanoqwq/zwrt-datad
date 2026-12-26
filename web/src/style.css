@@ -169,6 +169,31 @@ textarea {
   letter-spacing: -0.6px;
   line-height: 1.3;
 }
+.page-title-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: inherit;
+  text-decoration: none;
+  border-radius: 8px;
+  transition: color 0.16s ease, opacity 0.16s ease;
+}
+.page-title-link:hover {
+  color: var(--accent, #228be6);
+}
+.page-title-link:focus-visible {
+  outline: 2px solid var(--accent, #228be6);
+  outline-offset: 4px;
+}
+.page-title-link-icon {
+  flex-shrink: 0;
+  opacity: 0.68;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+.page-title-link:hover .page-title-link-icon {
+  opacity: 1;
+  transform: translate(1px, -1px);
+}
 .value {
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
@@ -1960,6 +1985,10 @@ button.overview-summary-tile:focus-visible {
 [data-theme-glass="on"] .mantine-SegmentedControl-root {
   background: rgba(var(--glass-hover-rgb), 0.07) !important;
   border: 1px solid var(--glass-divider) !important;
+}
+[data-theme-glass="on"] .mantine-SegmentedControl-control::before {
+  background: transparent !important;
+  opacity: 0 !important;
 }
 [data-theme-glass="on"] .mantine-SegmentedControl-indicator {
   background: rgba(255, 255, 255, 0.80) !important;

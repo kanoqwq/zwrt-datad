@@ -1326,7 +1326,31 @@ async fn enrich(
         .and_then(|net| net.get("type"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let qos = crate::u50_qos::state(&signaling, rat, || crate::qos::read_u50_for_plmn(mcc, mnc));
+    let wan_connected = fields
+        .get("net")
+        .and_then(|net| net.get("wan_status"))
+        .and_then(Value::as_str)
+        .is_some_and(crate::u50_qos::wan_status_connected);
+    let iccid = fields
+        .get("sim")
+        .and_then(|sim| sim.get("iccid"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let active_apn = cfg
+        .get("wan_apn")
+        .or_else(|| cfg.get("apn_name"))
+        .map(String::as_str)
+        .unwrap_or_default();
+    let qos = crate::u50_qos::state_with_cache(
+        &signaling,
+        rat,
+        wan_connected,
+        iccid,
+        mcc,
+        mnc,
+        active_apn,
+        || crate::qos::read_u50_for_plmn(mcc, mnc),
+    );
     fields.insert("qos".into(), qos);
     fields.insert("interfaces".into(), u50_sys::interfaces(cfg).await);
     fields.insert("u50_diag".into(), crate::u50_diag::block());
@@ -1443,6 +1467,7 @@ pub async fn run(
         .timeout(Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    crate::u50_qos::init_cache_dir(&data_dir);
     if signaling {
         crate::u50_signal::enable();
         crate::u50_signal::configure(&data_dir);

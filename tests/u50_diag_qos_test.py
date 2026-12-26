@@ -119,6 +119,25 @@ class QosTest(unittest.TestCase):
         self.assertEqual(rows[2]["qos_sessions"][0]["ambr_dl_bps"], 512_000_000)
         self.assertEqual(rows[3]["qos_sessions"], [])
 
+    def test_eps_extended_apn_ambr_0x5f(self):
+        # 4G Activate Default EPS Bearer Context Request with Qualcomm Rel-15.4.0 v1 header,
+        # ePCO (0x7B), and Extended APN-AMBR (0x5F: 1000M DL / 200M UL).
+        eps_ext = bytes.fromhex("5200c101090908696e7465726e65740501c00002017b000480000d005f060b00010600c8")
+        rows = self.replay([packet(eps_ext, 0xB0E2, vendor=bytes.fromhex("010f0400"))], sanitized=True)
+        self.assertEqual(rows[0]["qos_domain"], "eps")
+        session = rows[0]["qos_sessions"][0]
+        self.assertEqual((session["qci"], session["ambr_dl_bps"], session["ambr_ul_bps"]), (9, 1_000_000_000, 200_000_000))
+
+    def test_n26_tau_promotes_mapped_eps_from_5gs(self):
+        # 5G Accept (carries IE 0x75 Mapped EPS EBI=5 QCI=9) -> 4G TAU Accept (0x49).
+        tau_accept = bytes.fromhex("074901")
+        rows = self.replay([packet(NR), packet(tau_accept, 0xB0EC, vendor=bytes.fromhex("010f0400"))], sanitized=True)
+        self.assertEqual(rows[0]["qos_domain"], "5gs")
+        self.assertEqual(len(rows[0]["qos_sessions"]), 1)
+        self.assertEqual(rows[1]["qos_domain"], "eps")
+        session = rows[1]["qos_sessions"][0]
+        self.assertEqual((session["domain"], session["id"], session["qci"], session["apn"]), ("eps", 5, 9, "internet"))
+
     def test_ims_and_data_stay_separate_release_clears_only_one(self):
         rows = self.replay([packet(NR), packet(nr_accept("ims", 2, 5)), packet(bytes.fromhex("2e0200d324")), packet(bytes.fromhex("2e0100d4"))])
         self.assertEqual([s["qci"] for s in rows[1]["qos_sessions"]], [9, 5])

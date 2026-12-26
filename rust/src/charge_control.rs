@@ -321,6 +321,13 @@ impl ChargeControl {
         Ok(self.snapshot(live))
     }
 
+    pub fn is_bypass_holding(&self) -> bool {
+        self.available()
+            && self.config.mode != ChargeMode::Off
+            && !self.config.full_once
+            && self.latched_stop
+    }
+
     pub fn snapshot(&self, live: &LiveSnapshot) -> Value {
         let available = self.available();
         let hw_status = if available {

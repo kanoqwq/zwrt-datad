@@ -294,6 +294,10 @@ pub enum ChangePasswordError {
     Failed(String),
 }
 
+/// Uppercase SHA-256 of the default U50 series admin password (`admin`).
+pub const DEFAULT_ADMIN_PASSWORD_HASH: &str =
+    "8C6976E5B5410415BDE908BD4DEE15DFB167A9C873FC4BB8A81F6F2AB448A918";
+
 /// Verify the original WebUI admin password without creating or replacing
 /// the daemon's OEM cookie session. The root-only cfg value is the same
 /// uppercase SHA-256 used by the firmware's login challenge.
@@ -821,6 +825,25 @@ impl Ctl {
             return Err(ChangePasswordError::Failed(
                 "设备回读校验未通过，请确认密码是否已生效".into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// One-click reset of the U50 series (U50 Pro / U50S) admin password to `admin`
+    /// via `cfg set admin_Password=<SHA256("admin")>` and `cfg save`.
+    pub async fn reset_password_to_admin(&self) -> Result<(), String> {
+        let program =
+            std::env::var("ZWRT_DATAD_U50_CFG_BIN").unwrap_or_else(|_| "/usr/bin/cfg".into());
+        let assignment = format!("admin_Password={DEFAULT_ADMIN_PASSWORD_HASH}");
+        crate::command::run(&program, ["set", assignment.as_str()], Duration::from_secs(5))
+            .await
+            .map_err(|e| format!("写入默认密码失败：{e}"))?;
+        crate::command::run(&program, ["save"], Duration::from_secs(5))
+            .await
+            .map_err(|e| format!("保存密码配置失败：{e}"))?;
+        self.oem.drop_session().await;
+        if !verify_password("admin", "admin").await {
+            return Err("重置后回读校验未通过，请确认 cfg 保存是否生效".into());
         }
         Ok(())
     }

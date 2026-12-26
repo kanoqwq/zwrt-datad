@@ -1411,7 +1411,8 @@ impl App {
                 "/cpu-tune/reset",
                 post(cpu_tune_reset_post).layer(RequestBodyLimitLayer::new(512)),
             )
-            .route("/auth/password", post(auth_change_password));
+            .route("/auth/password", post(auth_change_password))
+            .route("/auth/password/reset", post(auth_reset_password));
         if !require_auth {
             router = router
                 .route(
@@ -1903,6 +1904,43 @@ struct ChangePasswordRequest {
     new_password: String,
 }
 
+async fn auth_reset_password(State(app): State<App>) -> Response {
+    let Some(ctl) = crate::u50_ctl::get() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "unsupported",
+                    "message": "一键重置密码仅支持 U50 系列设备（U50 Pro / U50S）"
+                }
+            })),
+        )
+            .into_response();
+    };
+    match ctl.reset_password_to_admin().await {
+        Ok(()) => match app.inner.sessions.lock().await.revoke_all_and_issue() {
+            Ok((token, expires_at)) => (
+                StatusCode::OK,
+                Json(auth::token_reply(token, expires_at)),
+            )
+                .into_response(),
+            Err(_) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+        },
+        Err(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "reset_password_failed",
+                    "message": msg
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn auth_change_password(
     State(app): State<App>,
     Json(req): Json<ChangePasswordRequest>,
@@ -2109,6 +2147,14 @@ async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
         app.ensure_u50_fresh().await;
     }
     let mut snapshot = app.snapshot().await;
+    if let Some(Value::Object(bat)) = snapshot.fields.get_mut("battery") {
+        let online = bat
+            .get("charger_connect")
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+            .unwrap_or(false);
+        let bypass = online && app.inner.charge_control.lock().await.is_bypass_holding();
+        bat.insert("bypass_active".into(), json!(bypass));
+    }
     if let Some(ctl) = crate::u50_ctl::get() {
         snapshot
             .fields
@@ -2157,6 +2203,8 @@ fn capability_controls() -> Vec<&'static str> {
             "cat.mode",
             "cat.proxies",
             "cat.select",
+            "nv.read",
+            "nv.write_imei",
         ]);
         if crate::charge_control::is_available() {
             controls.extend_from_slice(&[
@@ -2228,6 +2276,7 @@ async fn capabilities() -> Json<Value> {
         "controls":controls,
         "battery_history":true,
         "charge_control":charge_control,
+        "u50_password_reset":crate::u50_ctl::get().is_some(),
         "rewrite":"rust"
     }))
 }
@@ -2479,6 +2528,70 @@ async fn modem_features_apply(State(app): State<App>, payload: Result<Json<crate
 async fn modem_features_restore(State(app): State<App>, payload: Result<Json<crate::modem_features::Request>, JsonRejection>) -> Response {
     modem_features_change(app, payload, true).await
 }
+fn decode_imei_from_nv550(data: &Value) -> Option<String> {
+    if data.get("encoding").and_then(Value::as_str) != Some("hex") {
+        return None;
+    }
+    if data.get("bytes").and_then(Value::as_u64) != Some(133) {
+        return None;
+    }
+    let hex = data.get("hex").and_then(Value::as_str)?;
+    if hex.len() != 266 {
+        return None;
+    }
+    let mut b = [0u8; 133];
+    for i in 0..133 {
+        b[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    if b[0] != 0x26
+        || b[1] != 0x26
+        || b[2] != 2
+        || b[131] != 0
+        || b[132] != 0
+        || b[3] != 8
+        || (b[4] & 15) != 10
+        || (b[4] >> 4) > 9
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(15);
+    out.push((b'0' + (b[4] >> 4)) as char);
+    for &byte in &b[5..12] {
+        let lo = byte & 15;
+        let hi = byte >> 4;
+        if lo > 9 || hi > 9 {
+            return None;
+        }
+        out.push((b'0' + lo) as char);
+        out.push((b'0' + hi) as char);
+    }
+    Some(out)
+}
+
+fn build_nvconfig_imei(imei: &str) -> Result<String, &'static str> {
+    if imei.len() != 15
+        || !imei.bytes().all(|c| c.is_ascii_digit())
+        || imei.bytes().all(|c| c == b'0')
+    {
+        return Err("IMEI 必须为 15 位数字，且不能全为 0");
+    }
+    let d: Vec<u8> = imei.bytes().map(|c| c - b'0').collect();
+    let mut b = [0u8; 9];
+    b[0] = 8;
+    b[1] = (d[0] << 4) | 10;
+    for i in 0..7 {
+        b[i + 2] = (d[i * 2 + 2] << 4) | d[i * 2 + 1];
+    }
+    let par = b
+        .iter()
+        .map(|x| format!("0x{x:02X}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        "[NV_SYS0]\nset=1\ntype=2\nnvcode=550\nlen=9\npar={par}\n"
+    ))
+}
+
 async fn efs_nvread(
     State(app): State<App>,
     query: Result<Query<crate::efs::NvReadQuery>, axum::extract::rejection::QueryRejection>,
@@ -3125,6 +3238,128 @@ async fn control(
                 Json(json!({"ok":false,"action":action,"error":{"code":"cat_controller_failed","message":e.to_string()}})),
             )
                 .into_response(),
+        };
+    }
+    if action == "nv.read" {
+        let Some(item_u64) = body
+            .get("params")
+            .and_then(|p| p.get("item"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .filter(|&v| v <= u16::MAX as u64)
+        else {
+            return invalid_parameter(action, "NV 编号必须为 0–65535");
+        };
+        let item = item_u64 as u16;
+        return match app
+            .inner
+            .efs
+            .execute(crate::efs::Operation::NvRead(crate::efs::NvReadQuery { item }))
+            .await
+        {
+            Ok(crate::efs::Output::Json(value)) => {
+                app.record("nv", "read", "success", "", "").await;
+                let data = value.get("data").unwrap_or(&Value::Null);
+                let hex = data
+                    .get("hex")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let bytes = data.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                let imei = if item == 550 {
+                    decode_imei_from_nv550(data).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                control_ok(
+                    action,
+                    json!({
+                        "item": item,
+                        "bytes": bytes,
+                        "hex": hex,
+                        "imei": imei,
+                    }),
+                )
+            }
+            Ok(crate::efs::Output::Binary(_)) => {
+                control_failed(action, "unexpected binary nvread".to_owned())
+            }
+            Err(err) => {
+                let code = err.body["error"]["code"]
+                    .as_str()
+                    .unwrap_or("nv_failed")
+                    .to_owned();
+                let message = err.body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("NV 读取失败")
+                    .to_owned();
+                app.record("nv", "read", "failed", &code, "").await;
+                (
+                    err.status,
+                    Json(json!({
+                        "ok": false,
+                        "action": action,
+                        "error": { "code": code, "message": message }
+                    })),
+                )
+                    .into_response()
+            }
+        };
+    }
+    if action == "nv.write_imei" {
+        let imei = body
+            .get("params")
+            .and_then(|p| p.get("imei"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let config = match build_nvconfig_imei(&imei) {
+            Ok(cfg) => cfg,
+            Err(msg) => return invalid_parameter(action, msg),
+        };
+        return match app
+            .inner
+            .efs
+            .execute(crate::efs::Operation::Upload {
+                path: "/nvefs/nvconfig.ini".into(),
+                bytes: config.as_bytes().to_vec(),
+            })
+            .await
+        {
+            Ok(_) => {
+                app.record("nv", "write_imei", "success", "", "").await;
+                control_ok(
+                    action,
+                    json!({
+                        "path": "/nvefs/nvconfig.ini",
+                        "imei": imei,
+                        "config": config,
+                    }),
+                )
+            }
+            Err(err) => {
+                let code = err.body["error"]["code"]
+                    .as_str()
+                    .unwrap_or("nv_write_failed")
+                    .to_owned();
+                let message = err.body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("写入 nvconfig.ini 失败")
+                    .to_owned();
+                app.record("nv", "write_imei", "failed", &code, "").await;
+                (
+                    err.status,
+                    Json(json!({
+                        "ok": false,
+                        "action": action,
+                        "error": { "code": code, "message": message }
+                    })),
+                )
+                    .into_response()
+            }
         };
     }
     if action == "battery.charge_control.get" {
@@ -6328,6 +6563,30 @@ mod tests {
         assert!(!static_token_valid(None, Some("anything")));
         assert!(static_token_valid(Some("secret"), Some("secret")));
         assert!(!static_token_valid(Some("secret"), Some("wrong")));
+    }
+
+    #[test]
+    fn nv_imei_roundtrip_and_validation() {
+        let imei = "861234567890123";
+        let cfg = build_nvconfig_imei(imei).unwrap();
+        assert_eq!(
+            cfg,
+            "[NV_SYS0]\nset=1\ntype=2\nnvcode=550\nlen=9\npar=0x08,0x8A,0x16,0x32,0x54,0x76,0x98,0x10,0x32\n"
+        );
+        let mut raw = [0u8; 133];
+        raw[0] = 0x26;
+        raw[1] = 0x26;
+        raw[2] = 0x02;
+        raw[3..12].copy_from_slice(&[0x08, 0x8A, 0x16, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32]);
+        let hex: String = raw.iter().map(|b| format!("{b:02X}")).collect();
+        let decoded = decode_imei_from_nv550(&json!({
+            "encoding": "hex",
+            "bytes": 133,
+            "hex": hex,
+        }));
+        assert_eq!(decoded.as_deref(), Some(imei));
+        assert!(build_nvconfig_imei("000000000000000").is_err());
+        assert!(build_nvconfig_imei("12345").is_err());
     }
 
     #[test]

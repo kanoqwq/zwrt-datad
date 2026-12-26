@@ -465,6 +465,10 @@ export const decodeEps = safe((b) => {
         );
       if (dl !== null && ul !== null) nas.ambr = { dl, ul };
     }
+    if (ie === 0x5f) {
+      const ambr = sessionAmbr(value);
+      if (ambr) nas.ambr = ambr;
+    }
     if (ie === 0x5b && type === 0xc9 && value.length && value[0] > 0)
       nas.qci = value[0];
   }

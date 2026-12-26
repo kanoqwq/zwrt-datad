@@ -32,6 +32,22 @@ const MAX_NES_FILENAME_BYTES: usize = 92;
 const DEFAULT_DIM: i64 = 28;
 const DEFAULT_BLUR: i64 = 46;
 const DEFAULT_THEME_COLOR: &str = "#38d0ff";
+const DEFAULT_HOME_LAYOUT: &str = "classic";
+const VALID_HOME_LAYOUTS: [&str; 6] = ["classic", "amoled", "aurora", "nord", "zen", "catppuccin"];
+const VALID_HOME_TILES: [&str; 12] = [
+    "month_data",
+    "day_data",
+    "memory",
+    "temps",
+    "cpu",
+    "qci_ambr",
+    "signal",
+    "clients",
+    "battery",
+    "uptime",
+    "cat",
+    "sms",
+];
 
 pub fn dir() -> PathBuf {
     std::env::var("ZWRT_DATAD_DEVUI_DIR")
@@ -73,17 +89,44 @@ fn read_autostart(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn read_wallpaper_cfg(root: &Path) -> (i64, i64, bool, String, String) {
+fn valid_home_layout(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    VALID_HOME_LAYOUTS
+        .iter()
+        .copied()
+        .find(|&candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
+fn valid_home_tile(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    VALID_HOME_TILES
+        .iter()
+        .copied()
+        .find(|&candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
+fn parse_home_tiles_csv(raw: &str) -> Vec<String> {
+    let parsed: Vec<String> = raw
+        .split(',')
+        .filter_map(|part| valid_home_tile(part).map(str::to_owned))
+        .take(4)
+        .collect();
+    if parsed.len() == 4 { parsed } else { Vec::new() }
+}
+
+fn read_wallpaper_cfg(root: &Path) -> (i64, i64, bool, String, String, String, Vec<String>) {
     let mut dim = DEFAULT_DIM;
     let mut blur = DEFAULT_BLUR;
     let mut liquid_glass = true;
     let mut theme_color = DEFAULT_THEME_COLOR.to_owned();
     let mut surface_color = "#161e2c".to_owned();
+    let mut home_layout = DEFAULT_HOME_LAYOUT.to_owned();
+    let mut home_tiles: Vec<String> = Vec::new();
     let path = root.join(WALLPAPER_CFG);
     if is_regular_no_symlink(&path)
         && let Ok(text) = fs::read_to_string(path)
     {
-        for line in text.lines().take(16) {
+        for line in text.lines().take(24) {
             if let Some(rest) = line.trim().strip_prefix("dim=")
                 && let Ok(v) = rest.trim().parse::<i64>()
             {
@@ -100,10 +143,15 @@ fn read_wallpaper_cfg(root: &Path) -> (i64, i64, bool, String, String) {
             } else if let Some(rest) = line.trim().strip_prefix("surface_color=")
                 && let Some(color) = valid_theme_color(rest.trim()) {
                 surface_color = color;
+            } else if let Some(rest) = line.trim().strip_prefix("home_layout=")
+                && let Some(layout) = valid_home_layout(rest) {
+                home_layout = layout.to_owned();
+            } else if let Some(rest) = line.trim().strip_prefix("home_tiles=") {
+                home_tiles = parse_home_tiles_csv(rest);
             }
         }
     }
-    (dim, blur, liquid_glass, theme_color, surface_color)
+    (dim, blur, liquid_glass, theme_color, surface_color, home_layout, home_tiles)
 }
 
 fn valid_theme_color(raw: &str) -> Option<String> {
@@ -302,7 +350,7 @@ pub fn status() -> Value {
     };
     let running = !pids.is_empty();
     let autostart = read_autostart(&root);
-    let (dim, blur, liquid_glass, theme_color, surface_color) = read_wallpaper_cfg(&root);
+    let (dim, blur, liquid_glass, theme_color, surface_color, home_layout, home_tiles) = read_wallpaper_cfg(&root);
     let wp = current_wallpaper(&root);
     let (wp_custom, wp_format, wp_bytes, wp_updated_at) = match wp {
         Some((fmt, path)) => (
@@ -337,6 +385,8 @@ pub fn status() -> Value {
             "liquid_glass": liquid_glass,
             "theme_color": theme_color,
             "surface_color": surface_color,
+            "home_layout": home_layout,
+            "home_tiles": home_tiles,
         }
     })
 }
@@ -559,7 +609,7 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
         .get("clear")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (mut dim, mut blur, mut liquid_glass, mut theme_color, mut surface_color) = read_wallpaper_cfg(&root);
+    let (mut dim, mut blur, mut liquid_glass, mut theme_color, mut surface_color, mut home_layout, mut home_tiles) = read_wallpaper_cfg(&root);
     if let Some(value) = params.get("liquid_glass") {
         liquid_glass = value.as_bool().ok_or("liquid_glass must be boolean")?;
     }
@@ -568,6 +618,33 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
     }
     if let Some(value) = params.get("surface_color") {
         surface_color = value.as_str().and_then(valid_theme_color).ok_or("surface_color must be #RRGGBB")?;
+    }
+    if let Some(value) = params.get("home_layout") {
+        home_layout = value
+            .as_str()
+            .and_then(valid_home_layout)
+            .ok_or("home_layout must be one of classic/amoled/aurora/nord/zen/catppuccin")?
+            .to_owned();
+    }
+    if let Some(value) = params.get("home_tiles") {
+        let arr = value
+            .as_array()
+            .ok_or("home_tiles must be an array of 0 or 4 tile IDs")?;
+        if arr.is_empty() {
+            home_tiles.clear();
+        } else if arr.len() == 4 {
+            let mut next = Vec::with_capacity(4);
+            for item in arr {
+                let id = item
+                    .as_str()
+                    .and_then(valid_home_tile)
+                    .ok_or("invalid home_tiles item")?;
+                next.push(id.to_owned());
+            }
+            home_tiles = next;
+        } else {
+            return Err("home_tiles must contain 0 or 4 tile IDs".into());
+        }
     }
     if let Some(d) = params.get("dim").and_then(Value::as_i64) {
         if !(0..=85).contains(&d) {
@@ -623,10 +700,16 @@ pub fn wallpaper_set(params: &Value) -> Result<Value, String> {
             write_atomic(&root.join(keep_name), &bytes)?;
             let _ = fs::remove_file(root.join(drop_name));
         } else if current_wallpaper(&root).is_none()
-            && !["dim", "blur", "liquid_glass", "theme_color", "surface_color"].iter().any(|k| params.get(k).is_some()) {
+            && !["dim", "blur", "liquid_glass", "theme_color", "surface_color", "home_layout", "home_tiles"].iter().any(|k| params.get(k).is_some()) {
             return Err("image_base64 or clear=true is required".into());
         }
-        let cfg = format!("dim={dim}\nblur={blur}\nliquid_glass={}\ntheme_color={theme_color}\nsurface_color={surface_color}\n", u8::from(liquid_glass));
+        let mut cfg = format!(
+            "dim={dim}\nblur={blur}\nliquid_glass={}\ntheme_color={theme_color}\nsurface_color={surface_color}\nhome_layout={home_layout}\n",
+            u8::from(liquid_glass)
+        );
+        if home_tiles.len() == 4 {
+            cfg.push_str(&format!("home_tiles={}\n", home_tiles.join(",")));
+        }
         write_atomic(&root.join(WALLPAPER_CFG), cfg.as_bytes())?;
     }
 
@@ -1024,7 +1107,18 @@ mod tests {
         assert_eq!(styled["wallpaper"]["custom"], false);
         assert_eq!(styled["wallpaper"]["theme_color"], "#9f7aea");
         assert_eq!(styled["wallpaper"]["surface_color"], "#243b53");
-        assert_eq!(read_wallpaper_cfg(&tmp), (DEFAULT_DIM, DEFAULT_BLUR, false, "#9f7aea".into(), "#243b53".into()));
+        assert_eq!(
+            read_wallpaper_cfg(&tmp),
+            (
+                DEFAULT_DIM,
+                DEFAULT_BLUR,
+                false,
+                "#9f7aea".into(),
+                "#243b53".into(),
+                DEFAULT_HOME_LAYOUT.into(),
+                Vec::new()
+            )
+        );
         for invalid in [json!({"theme_color":"red"}),json!({"theme_color":"#xyz123"}),json!({"liquid_glass":1}),json!({"surface_color":"bad"})] {
             assert!(wallpaper_set(&invalid).is_err());
         }
@@ -1059,12 +1153,26 @@ mod tests {
         assert_eq!(BASE64.decode(preview["image_base64"].as_str().unwrap()).unwrap(), fake_png);
         assert!(s2["wallpaper"].get("image_base64").is_none());
 
+        let s2b = wallpaper_set(&json!({
+            "home_layout": "aurora",
+            "home_tiles": ["cat", "qci_ambr", "battery", "sms"]
+        })).unwrap();
+        assert_eq!(s2b["wallpaper"]["home_layout"], "aurora");
+        assert_eq!(s2b["wallpaper"]["home_tiles"], json!(["cat", "qci_ambr", "battery", "sms"]));
+        assert!(wallpaper_set(&json!({"home_layout": "invalid_theme"})).is_err());
+        assert!(wallpaper_set(&json!({"home_tiles": ["cat", "sms"]})).is_err());
+        assert!(wallpaper_set(&json!({"home_tiles": ["cat", "sms", "cpu", "bogus"]})).is_err());
+        let s2c = wallpaper_set(&json!({"home_tiles": []})).unwrap();
+        assert_eq!(s2c["wallpaper"]["home_tiles"], json!([]));
+
         // Clear restores default
         let s3 = wallpaper_set(&json!({"clear": true})).unwrap();
         assert_eq!(s3["wallpaper"]["custom"], false);
         assert_eq!(s3["wallpaper"]["liquid_glass"], true);
         assert_eq!(s3["wallpaper"]["theme_color"], DEFAULT_THEME_COLOR);
         assert_eq!(s3["wallpaper"]["surface_color"], "#161e2c");
+        assert_eq!(s3["wallpaper"]["home_layout"], DEFAULT_HOME_LAYOUT);
+        assert_eq!(s3["wallpaper"]["home_tiles"], json!([]));
         assert_eq!(wallpaper_get_in(&tmp).unwrap()["custom"], false);
 
         // A wrapper can survive long enough to be mistaken for UI by argv

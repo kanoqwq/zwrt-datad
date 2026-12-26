@@ -1170,6 +1170,7 @@ export function CatPage() {
               </Text>
               <SegmentedControl
                 size="xs"
+                withItemsBorders={false}
                 value={cfg?.rule_mode || "rule"}
                 disabled={op.busy}
                 onChange={(v) => void handleRuleModeChange(v)}
@@ -1341,6 +1342,7 @@ export function CatPage() {
             <SegmentedControl
               fullWidth
               size="xs"
+              withItemsBorders={false}
               value={routeMode}
               disabled={op.busy}
               onChange={(v) =>

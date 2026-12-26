@@ -79,6 +79,7 @@ import {
   ChevronRight,
   Cpu,
   Database,
+  ExternalLink,
   FileClock,
   FolderOpen,
   Globe,
@@ -333,15 +334,16 @@ const pages = [
     ["nms", "NMS 远程管理", Globe],
     ["oem", "官方后台避让", Shield],
     ["password", "修改后台密码", KeyRound],
-    ["devui", "屏幕 UI (DevUI)", Monitor],
+    ["devui", "屏幕 UI (DevUI)", Monitor, "https://github.com/33333s/zwrt-devui"],
     ["modem-features", "基带特性 · U50 Pro", Radio],
     ["battery", "电池监控与曲线", BatteryCharging],
     ["powerbank", "USB-A 供电管理", Usb],
-  ].map(([id, label, icon]) => ({
+  ].map(([id, label, icon, href]) => ({
     id,
     label,
     icon: icon ?? Settings,
     caption: "设备配置与运行状态。",
+    ...(href ? { href } : {}),
   })),
 ];
 function PageContent({ page }) {
@@ -1562,7 +1564,25 @@ function App({ themePrefs, onOpenTheme, onSchemeChange, onAuthApi }) {
                         fw={650}
                         className="page-title"
                       >
-                        {item.label}
+                        {item.href ? (
+                          <a
+                            href={item.href}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="page-title-link"
+                            title={`${item.label} · GitHub（新标签页打开）`}
+                            aria-label={`${item.label} GitHub 仓库（新标签页打开）`}
+                          >
+                            <span>{item.label}</span>
+                            <ExternalLink
+                              size={19}
+                              className="page-title-link-icon"
+                              aria-hidden="true"
+                            />
+                          </a>
+                        ) : (
+                          item.label
+                        )}
                       </Title>
                       <Text size="sm" c="dimmed" mt={7} className="page-caption">
                         {item.caption}

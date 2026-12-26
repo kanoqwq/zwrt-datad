@@ -15,6 +15,7 @@ import {
 import {
   Download,
   KeyRound,
+  RotateCcw,
   Shield,
   Terminal as TerminalIcon,
 } from "lucide-react";
@@ -415,8 +416,9 @@ function passwordStrength(pw) {
 
 export function PasswordPage() {
   const api = usePageApi(),
-    { api: client, navigate } = useServices(),
+    { api: client, navigate, ask, connection } = useServices(),
     op = useOperation(),
+    canResetAdmin = !!connection?.capabilities?.u50_password_reset,
     [currentPassword, setCurrentPassword] = useState(""),
     [newPassword, setNewPassword] = useState(""),
     [confirmPassword, setConfirmPassword] = useState("");
@@ -469,6 +471,54 @@ export function PasswordPage() {
       {
         write: true,
         message: "后台密码已修改，其他浏览器需使用新密码重新登录",
+      },
+    );
+  }
+
+  async function resetToAdmin() {
+    if (!canResetAdmin || op.busy) return;
+    if (
+      !(await ask({
+        title: "一键重置密码为 admin？",
+        body: (
+          <Text size="sm">
+            将把设备官方后台与 datad 的管理员密码重置为默认密码{" "}
+            <Text span fw={700}>
+              admin
+            </Text>
+            。当前浏览器会自动续签并更新已记住的密码，其他已登录浏览器将被注销。
+          </Text>
+        ),
+        confirm: "确认重置为 admin",
+      }))
+    ) {
+      return;
+    }
+    await op.run(
+      async () => {
+        const res = await api.request("/auth/password/reset", {
+          method: "POST",
+        });
+        if (res && typeof res.access_token === "string" && res.access_token) {
+          client.token = res.access_token;
+        }
+        try {
+          const prefs = createLoginPreferences(client.base);
+          const saved = prefs.read();
+          if (saved) {
+            prefs.save(saved.user || "admin", "admin", !!saved.automatic);
+          }
+        } catch {
+          // Ignore browser storage issues
+        }
+        setCurrentPassword("");
+        setNewPassword("");
+        setConfirmPassword("");
+        return res;
+      },
+      {
+        write: true,
+        message: "后台密码已重置为 admin，其他浏览器需使用 admin 重新登录",
       },
     );
   }
@@ -545,10 +595,22 @@ export function PasswordPage() {
                 </Stack>
               </Alert>
             )}
-            <Group gap="sm">
+            <Group gap="sm" wrap="wrap">
               <Button type="submit" loading={op.busy} disabled={!canSubmit}>
                 保存新密码
               </Button>
+              {canResetAdmin && (
+                <Button
+                  type="button"
+                  variant="light"
+                  color="orange"
+                  leftSection={<RotateCcw size={14} />}
+                  disabled={op.busy}
+                  onClick={resetToAdmin}
+                >
+                  一键重置密码
+                </Button>
+              )}
               {dirty && (
                 <Button
                   type="button"
